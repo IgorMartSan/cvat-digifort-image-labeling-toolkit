@@ -1,0 +1,916 @@
+<!-- ETAPA 3: TRATAMENTO DE IMAGEM (RECORTE) -->
+<div class="card-neutral mb-4 p-3" id="clone-step-3-card">
+    <div class="d-flex align-items-center justify-content-between mb-2">
+        <div class="d-flex align-items-center">
+            <span class="step-header-tag">3</span>
+            <span class="fw-bold">Tratamento da Imagem na Clonagem (Recorte com Preservação de Labels)</span>
+        </div>
+        <span class="badge bg-info-subtle text-dark border">
+            {{ analysis.total_frames | default(0) }} imagens ({{ analysis.annotated_images | default(0) }} anotadas · {{ analysis.empty_images | default(0) }} sem classe) | {{ analysis.total_shapes | default(0) }} labels
+        </span>
+    </div>
+
+    <div class="alert alert-light border py-2 small mb-3">
+        <strong>Projeto Origem:</strong> {{ source_project_name }} (ID #{{ project_id }}) ·
+        <strong>Tasks:</strong> {{ task_ids|length }} ·
+        <strong>Classes ({{ analysis.classes|length }}):</strong>
+        {% for cls in analysis.classes %}
+        <span class="badge bg-secondary-subtle text-dark me-1">{{ cls.name }} ({{ cls.count }})</span>
+        {% endfor %}
+        <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle me-1">
+            Sem classe: {{ analysis.empty_images | default(0) }} foto(s)
+        </span>
+    </div>
+
+    <div class="mb-3">
+        <div class="form-check form-switch mb-2">
+            <input class="form-check-input" type="checkbox" id="clone-crop-enabled" checked onchange="toggleCloneCropUI()">
+            <label class="form-check-label fw-bold small" for="clone-crop-enabled">
+                Aplicar Recorte Retangular (Crop) nas Imagens e Anotações
+            </label>
+        </div>
+        <div class="form-text small">
+            Quando ativado, cada frame será recortado na região selecionada e todas as bounding boxes e polígonos de segmentação dentro da área serão recalculados/recortados automaticamente para o novo tamanho (ex: 640×640). Desative para copiar em tamanho original.
+        </div>
+    </div>
+
+    <div id="clone-crop-settings-box" class="p-3 bg-light rounded border mb-3">
+        <!-- Seletor de Imagem de Referência (Task CVAT, Câmera do Projeto ou Upload Local) -->
+        <div class="p-3 bg-white rounded border mb-3">
+            <span class="small fw-bold text-dark d-block mb-2">📷 Imagem de Referência para Escolher o Recorte</span>
+            <div class="row g-2 align-items-end">
+                <div class="col-md-4">
+                    <label class="form-label small text-muted mb-1">1. Task Escolhida do Dataset:</label>
+                    <div class="input-group input-group-sm">
+                        <select class="form-select form-select-sm" id="clone-ref-cvat-task-select" onchange="onCloneTaskRefChange()">
+                            {% for tid in task_ids %}
+                            <option value="{{ tid }}" {% if (analysis.sample_task_id or task_ids[0]) == tid %}selected{% endif %}>
+                                Task CVAT #{{ tid }}
+                            </option>
+                            {% endfor %}
+                        </select>
+                        <button type="button" class="btn btn-outline-secondary" onclick="loadCloneCvatSampleFrame(true)" title="Próximo frame da task">
+                            🔄 Frame
+                        </button>
+                    </div>
+                </div>
+
+                <div class="col-md-5">
+                    <label class="form-label small text-muted mb-1">2. Ou Câmera do Projeto:</label>
+                    <div class="input-group input-group-sm">
+                        <select class="form-select form-select-sm" id="clone-ref-camera-select" onchange="onCloneCameraSelectChange()">
+                            <option value="">-- Selecionar câmera cadastrada --</option>
+                            {% for cam in camera_sources %}
+                            <option value="{{ cam.url }}"
+                                    data-cam-name="{{ cam.camera_name }}"
+                                    data-crop-enabled="{{ 'true' if cam.crop_enabled else 'false' }}"
+                                    data-crop-x="{{ cam.crop_x or 0 }}"
+                                    data-crop-y="{{ cam.crop_y or 0 }}"
+                                    data-crop-w="{{ cam.crop_width or '' }}"
+                                    data-crop-h="{{ cam.crop_height or '' }}">
+                                {{ cam.label }}
+                            </option>
+                            {% endfor %}
+                        </select>
+                        <button type="button" class="btn btn-outline-primary" id="btn-clone-capture-cam" onclick="loadCloneCameraSnapshot()">
+                            📷 Capturar
+                        </button>
+                    </div>
+                </div>
+
+                <div class="col-md-3">
+                    <label class="form-label small text-muted mb-1">3. Ou Arquivo Local:</label>
+                    <input type="file" class="form-control form-control-sm" id="clone-ref-local-file" accept="image/*" onchange="loadCloneLocalReferenceFile(this)">
+                </div>
+            </div>
+            <div class="small text-muted mt-2 font-monospace" id="clone-ref-source-status">
+                Fonte padrão: Frame da Task CVAT escolhida (carregado automaticamente ao abrir o seletor visual).
+            </div>
+            <div id="clone-inline-preview-row" class="mt-2 pt-2 border-top d-none">
+                <div class="d-flex align-items-center justify-content-between mb-1">
+                    <span class="small fw-semibold text-dark">Pré-visualização da Imagem Carregada (clique para abrir/ajustar o recorte):</span>
+                    <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2 small" onclick="openCloneCropModal()">🔍 Ampliar / Ajustar Recorte</button>
+                </div>
+                <div class="bg-dark rounded p-2 text-center">
+                    <img id="clone-inline-ref-img" src="" alt="Pré-visualização" onclick="openCloneCropModal()" style="max-width: 100%; max-height: 220px; width: auto; height: auto; cursor: pointer; border-radius: 4px;">
+                </div>
+            </div>
+        </div>
+
+        <div class="row g-3 align-items-end">
+            <div class="col-md-2">
+                <label class="form-label small fw-bold">Largura (W):</label>
+                <input type="number" class="form-control form-control-sm" id="clone-crop-width" value="640" min="32" max="10000" onchange="invalidateCloneCropConfirm()">
+            </div>
+            <div class="col-md-2">
+                <label class="form-label small fw-bold">Altura (H):</label>
+                <input type="number" class="form-control form-control-sm" id="clone-crop-height" value="640" min="32" max="10000" onchange="invalidateCloneCropConfirm()">
+            </div>
+            <div class="col-md-2">
+                <label class="form-label small fw-bold">Posição X:</label>
+                <input type="number" class="form-control form-control-sm" id="clone-crop-x" value="0" min="0" max="10000" onchange="invalidateCloneCropConfirm()">
+            </div>
+            <div class="col-md-2">
+                <label class="form-label small fw-bold">Posição Y:</label>
+                <input type="number" class="form-control form-control-sm" id="clone-crop-y" value="0" min="0" max="10000" onchange="invalidateCloneCropConfirm()">
+            </div>
+            <div class="col-md-4 d-flex gap-2">
+                <button type="button" class="btn btn-primary btn-sm flex-grow-1 fw-bold" id="btn-open-clone-crop-modal" onclick="openCloneCropModal()">
+                    🎯 Escolher Região Visualmente
+                </button>
+            </div>
+        </div>
+
+        <div class="row g-3 align-items-center mt-2">
+            <div class="col-md-5">
+                <label class="form-label small fw-bold mb-1">Área mínima dentro do recorte (%) para manter a label:</label>
+                <div class="input-group input-group-sm">
+                    <input type="number" class="form-control" id="clone-min-area-pct" value="15" min="0" max="100" step="5">
+                    <span class="input-group-text">%</span>
+                </div>
+            </div>
+            <div class="col-md-7">
+                <div id="clone-crop-confirm-badge" class="small text-muted mt-3">
+                    ⚠️ Clique em <strong>Escolher Região Visualmente</strong> para posicionar o recorte na imagem da task ou da câmera selecionada.
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="d-flex justify-content-between align-items-center pt-3 border-top mt-3">
+        <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-2" onclick="showCloneStep(2)">
+            <span>⬅</span>
+            <span>Voltar</span>
+        </button>
+        <button type="button" class="btn btn-primary-dark d-flex align-items-center gap-2" onclick="if(validateCloneStep3AndAdvance(4)) showCloneStep(4);">
+            <span>Próximo (Destino)</span>
+            <span>➔</span>
+        </button>
+    </div>
+</div>
+
+<!-- ETAPA 4: PROJETO CVAT DE DESTINO -->
+<div class="card-neutral mb-4 p-3" id="clone-step-4-card" style="display: none;">
+    <div class="d-flex align-items-center mb-3">
+        <span class="step-header-tag">4</span>
+        <span class="fw-bold">Configurar Projeto CVAT de Destino e Opções de Cópia</span>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-md-6">
+            <div class="form-check p-3 border rounded h-100">
+                <input class="form-check-input" type="radio" name="clone_dest_mode" id="clone-dest-new" value="new" checked onchange="toggleCloneDestMode()">
+                <label class="form-check-label fw-bold d-block" for="clone-dest-new">
+                    ✨ Criar Novo Projeto no CVAT
+                </label>
+                <small class="text-muted">Cria um projeto novo já com todas as classes/labels copiadas do projeto origem.</small>
+            </div>
+        </div>
+        <div class="col-md-6">
+            <div class="form-check p-3 border rounded h-100">
+                <input class="form-check-input" type="radio" name="clone_dest_mode" id="clone-dest-existing" value="existing" onchange="toggleCloneDestMode()">
+                <label class="form-check-label fw-bold d-block" for="clone-dest-existing">
+                    📂 Usar Projeto Existente no CVAT
+                </label>
+                <small class="text-muted">Adiciona novas tasks ao projeto selecionado e cria classes ausentes automaticamente se necessário.</small>
+            </div>
+        </div>
+    </div>
+
+    <div id="clone-dest-new-fields" class="row g-3 mb-3 p-3 bg-light rounded border">
+        <div class="col-md-7">
+            <label class="form-label small fw-bold">Nome do Novo Projeto Destino:</label>
+            <input type="text" class="form-control" id="clone-dest-new-name" value="{{ source_project_name }} - Crop 640x640" placeholder="Ex: Meu Projeto 640x640">
+        </div>
+        <div class="col-md-5">
+            <label class="form-label small fw-bold">Organização (CVAT):</label>
+            <select class="form-select" id="clone-dest-org">
+                <option value="">Workspace Pessoal (Padrão)</option>
+                {% for org in organizations %}
+                <option value="{{ org.slug }}">{{ org.name }} ({{ org.slug }})</option>
+                {% endfor %}
+            </select>
+        </div>
+    </div>
+
+    <div id="clone-dest-existing-fields" class="row g-3 mb-3 p-3 bg-light rounded border" style="display: none;">
+        <div class="col-md-12">
+            <label class="form-label small fw-bold">Projeto Destino no CVAT:</label>
+            <select class="form-select" id="clone-dest-existing-id">
+                <option value="" disabled selected>Selecione o projeto destino...</option>
+                {% for p in projects %}
+                {% if p.id != project_id %}
+                <option value="{{ p.id }}">{{ p.name }} (ID: {{ p.id }})</option>
+                {% endif %}
+                {% endfor %}
+            </select>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-md-6">
+            <label class="form-label small fw-bold">Prefixo para o nome das novas tasks (opcional):</label>
+            <input type="text" class="form-control" id="clone-task-prefix" placeholder="Ex: crop640_">
+            <div class="form-text small">Se vazio, mantém exatamente o nome original da task.</div>
+        </div>
+        <div class="col-md-6 d-flex align-items-center">
+            <div class="form-check form-switch mt-3">
+                <input class="form-check-input" type="checkbox" id="clone-include-empty">
+                <label class="form-check-label small fw-bold" for="clone-include-empty">
+                    Incluir frames sem nenhuma anotação dentro do recorte
+                </label>
+                <div class="form-text small">Por padrão (desmarcado), frames em que todas as labels ficaram fora da área de recorte são ignorados.</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="d-flex justify-content-between align-items-center pt-3 border-top mt-3">
+        <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-2" onclick="showCloneStep(3)">
+            <span>⬅</span>
+            <span>Voltar</span>
+        </button>
+        <button type="button" class="btn btn-primary-dark d-flex align-items-center gap-2" onclick="if(validateCloneStep4AndAdvance()) showCloneStep(5);">
+            <span>Próximo (Resumo)</span>
+            <span>➔</span>
+        </button>
+    </div>
+</div>
+
+<!-- ETAPA 5: RESUMO E CONFIRMAÇÃO -->
+<div class="card-neutral mb-4 p-3" id="clone-step-5-card" style="display: none;">
+    <div class="d-flex align-items-center mb-3">
+        <span class="step-header-tag">5</span>
+        <span class="fw-bold">Resumo e Confirmar Clonagem</span>
+    </div>
+
+    <div class="p-3 bg-light rounded border mb-3" id="clone-summary-box">
+        Carregando resumo...
+    </div>
+
+    <div class="alert alert-info py-2 small mb-3">
+        A clonagem roda em segundo plano na fila de jobs para evitar timeout no navegador. Você será redirecionado para a aba <strong>Jobs</strong> para acompanhar o progresso frame a frame.
+    </div>
+
+    <div class="d-flex justify-content-between align-items-center pt-3 border-top mt-3">
+        <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-2" onclick="showCloneStep(4)">
+            <span>⬅</span>
+            <span>Voltar</span>
+        </button>
+        <button type="button" class="btn btn-success d-flex align-items-center gap-2 fw-bold" id="btn-start-clone-job" onclick="startCloneJob()">
+            <span>🚀 Iniciar Clonagem de Dataset</span>
+        </button>
+    </div>
+</div>
+
+<!-- MODAL INTERATIVO DE RECORTE -->
+<div class="modal fade" id="cloneCropModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header py-2">
+                <h6 class="modal-title fw-bold">🎯 Selecionar Região de Recorte ({{ source_project_name }})</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+            </div>
+            <div class="modal-body">
+                <!-- Barra de Fontes dentro do Modal -->
+                <div class="row g-2 align-items-end mb-2 pb-2 border-bottom">
+                    <div class="col-md-4">
+                        <label class="form-label small fw-bold mb-1">Task do Dataset:</label>
+                        <div class="input-group input-group-sm">
+                            <select class="form-select form-select-sm" id="modal-clone-task-select" onchange="syncTaskFromModalAndLoad(false)">
+                                {% for tid in task_ids %}
+                                <option value="{{ tid }}" {% if (analysis.sample_task_id or task_ids[0]) == tid %}selected{% endif %}>
+                                    Task CVAT #{{ tid }}
+                                </option>
+                                {% endfor %}
+                            </select>
+                            <button type="button" class="btn btn-outline-secondary" onclick="syncTaskFromModalAndLoad(true)" title="Próximo frame">
+                                🔄 Frame
+                            </button>
+                        </div>
+                    </div>
+                    <div class="col-md-5">
+                        <label class="form-label small fw-bold mb-1">Ou Câmera do Projeto:</label>
+                        <div class="input-group input-group-sm">
+                            <select class="form-select form-select-sm" id="modal-clone-camera-select">
+                                <option value="">-- Selecionar câmera --</option>
+                                {% for cam in camera_sources %}
+                                <option value="{{ cam.url }}" data-cam-name="{{ cam.camera_name }}">
+                                    {{ cam.label }}
+                                </option>
+                                {% endfor %}
+                            </select>
+                            <button type="button" class="btn btn-outline-primary" id="btn-modal-clone-capture-cam" onclick="syncCameraFromModalAndLoad()">
+                                📷 Capturar
+                            </button>
+                        </div>
+                    </div>
+                    <div class="col-md-3 d-flex gap-1">
+                        <button type="button" class="btn btn-outline-primary btn-sm w-100" id="btn-clone-toggle-preview" onclick="toggleClonePreviewResult()">
+                            👁️ Visualizar Resultado
+                        </button>
+                    </div>
+                </div>
+
+                <div class="row g-2 mb-2 align-items-center">
+                    <div class="col-md-4">
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text">W</span>
+                            <input type="number" class="form-control" id="modal-clone-w" value="640" min="32" oninput="redrawCloneCropCanvas()">
+                            <span class="input-group-text">H</span>
+                            <input type="number" class="form-control" id="modal-clone-h" value="640" min="32" oninput="redrawCloneCropCanvas()">
+                        </div>
+                    </div>
+                    <div class="col-md-4">
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text">X</span>
+                            <input type="number" class="form-control" id="modal-clone-x" value="0" min="0" oninput="redrawCloneCropCanvas()">
+                            <span class="input-group-text">Y</span>
+                            <input type="number" class="form-control" id="modal-clone-y" value="0" min="0" oninput="redrawCloneCropCanvas()">
+                        </div>
+                    </div>
+                    <div class="col-md-4 d-flex gap-1 flex-wrap justify-content-end">
+                        <button type="button" class="btn btn-outline-secondary btn-sm py-0" onclick="applyCloneModalPreset(640, 640)">640×640</button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm py-0" onclick="applyCloneModalPreset(800, 800)">800×800</button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm py-0" onclick="applyCloneModalPreset(1024, 1024)">1024×1024</button>
+                    </div>
+                </div>
+
+                <div class="small text-muted mb-2 font-monospace" id="clone-modal-img-info">
+                    Clique ou arraste na imagem abaixo para posicionar o recorte.
+                </div>
+
+                <div class="text-center bg-dark rounded p-2 position-relative" style="max-height: 60vh; overflow: auto;">
+                    <canvas id="clone-crop-canvas" style="max-width: 100%; max-height: 58vh; width: auto; height: auto; cursor: crosshair; display: inline-block;"></canvas>
+                    <canvas id="clone-crop-preview-canvas" style="max-width: 100%; max-height: 58vh; width: auto; height: auto; display: none; border: 2px solid #0d6efd;"></canvas>
+                </div>
+            </div>
+            <div class="modal-footer py-2">
+                <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Cancelar</button>
+                <button type="button" class="btn btn-success btn-sm fw-bold" onclick="confirmCloneCropSelection()">
+                    ✅ Confirmar Recorte
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+(function() {
+    window.CLONE_SOURCE_PROJECT_ID = {{ project_id | int }};
+    window.CLONE_SOURCE_PROJECT_NAME = {{ source_project_name|tojson }};
+    window.CLONE_SELECTED_TASK_IDS = {{ task_ids|tojson }};
+    window.CLONE_TOTAL_FRAMES = {{ analysis.total_frames | default(0) | int }};
+    window.CLONE_ANNOTATED_FRAMES = {{ analysis.annotated_images | default(0) | int }};
+    window.CLONE_EMPTY_FRAMES = {{ analysis.empty_images | default(0) | int }};
+    window.CLONE_TOTAL_SHAPES = {{ analysis.total_shapes | default(0) | int }};
+    window.CLONE_CLASSES_LIST = {{ (analysis.classes or []) | tojson }};
+
+    var cloneRefImg = new Image();
+    var cloneImgLoaded = false;
+    var cloneLastImageDataUrl = '';
+    var cloneCvatFrameIdx = 0;
+    var cloneShowingPreview = false;
+    var cloneDragging = false;
+    var cloneDragOffsetX = 0;
+    var cloneDragOffsetY = 0;
+
+    window.toggleCloneCropUI = function() {
+        var enabled = document.getElementById('clone-crop-enabled').checked;
+        var box = document.getElementById('clone-crop-settings-box');
+        if (box) box.style.display = enabled ? 'block' : 'none';
+        savedCloneConfig.crop_enabled = enabled;
+    };
+
+    window.invalidateCloneCropConfirm = function() {
+        savedCloneConfig.crop_confirmed = false;
+        var badge = document.getElementById('clone-crop-confirm-badge');
+        if (badge) {
+            badge.innerHTML = '⚠️ Dimensões/posição alteradas. Clique em <strong>Escolher Região Visualmente</strong> para confirmar na imagem.';
+            badge.className = 'small text-warning mt-3';
+        }
+    };
+
+    window.toggleCloneDestMode = function() {
+        var isNew = document.getElementById('clone-dest-new').checked;
+        document.getElementById('clone-dest-new-fields').style.display = isNew ? 'flex' : 'none';
+        document.getElementById('clone-dest-existing-fields').style.display = isNew ? 'none' : 'flex';
+        savedCloneConfig.destination_mode = isNew ? 'new' : 'existing';
+    };
+
+    window.restoreCloneConfigState = function() {
+        document.getElementById('clone-crop-enabled').checked = !!savedCloneConfig.crop_enabled;
+        document.getElementById('clone-crop-width').value = savedCloneConfig.crop_width || '640';
+        document.getElementById('clone-crop-height').value = savedCloneConfig.crop_height || '640';
+        document.getElementById('clone-crop-x').value = savedCloneConfig.crop_x || '0';
+        document.getElementById('clone-crop-y').value = savedCloneConfig.crop_y || '0';
+        document.getElementById('clone-min-area-pct').value = savedCloneConfig.min_area_ratio || '15';
+        window.toggleCloneCropUI();
+
+        if (savedCloneConfig.destination_mode === 'existing') {
+            document.getElementById('clone-dest-existing').checked = true;
+        } else {
+            document.getElementById('clone-dest-new').checked = true;
+        }
+        if (savedCloneConfig.destination_project_name) {
+            document.getElementById('clone-dest-new-name').value = savedCloneConfig.destination_project_name;
+        }
+        if (savedCloneConfig.destination_organization) {
+            document.getElementById('clone-dest-org').value = savedCloneConfig.destination_organization;
+        }
+        if (savedCloneConfig.destination_project_id) {
+            document.getElementById('clone-dest-existing-id').value = savedCloneConfig.destination_project_id;
+        }
+        document.getElementById('clone-task-prefix').value = savedCloneConfig.task_name_prefix || '';
+        document.getElementById('clone-include-empty').checked = !!savedCloneConfig.include_empty_frames;
+        window.toggleCloneDestMode();
+    };
+
+    window.validateCloneStep3AndAdvance = function(targetStep) {
+        var enabled = document.getElementById('clone-crop-enabled').checked;
+        savedCloneConfig.crop_enabled = enabled;
+        savedCloneConfig.crop_width = document.getElementById('clone-crop-width').value;
+        savedCloneConfig.crop_height = document.getElementById('clone-crop-height').value;
+        savedCloneConfig.crop_x = document.getElementById('clone-crop-x').value;
+        savedCloneConfig.crop_y = document.getElementById('clone-crop-y').value;
+        savedCloneConfig.min_area_ratio = document.getElementById('clone-min-area-pct').value;
+
+        if (enabled) {
+            var w = parseInt(savedCloneConfig.crop_width, 10);
+            var h = parseInt(savedCloneConfig.crop_height, 10);
+            if (!w || w < 32 || !h || h < 32) {
+                alert('Informe largura e altura válidas (mínimo 32px) para o recorte.');
+                return false;
+            }
+        }
+        return true;
+    };
+
+    window.validateCloneStep4AndAdvance = function() {
+        var isNew = document.getElementById('clone-dest-new').checked;
+        savedCloneConfig.destination_mode = isNew ? 'new' : 'existing';
+        savedCloneConfig.destination_project_name = document.getElementById('clone-dest-new-name').value.trim();
+        savedCloneConfig.destination_organization = document.getElementById('clone-dest-org').value;
+        savedCloneConfig.destination_project_id = document.getElementById('clone-dest-existing-id').value;
+        savedCloneConfig.task_name_prefix = document.getElementById('clone-task-prefix').value;
+        savedCloneConfig.include_empty_frames = document.getElementById('clone-include-empty').checked;
+
+        if (isNew && !savedCloneConfig.destination_project_name) {
+            alert('Informe o nome do novo projeto CVAT de destino.');
+            return false;
+        }
+        if (!isNew && !savedCloneConfig.destination_project_id) {
+            alert('Selecione o projeto CVAT de destino existente.');
+            return false;
+        }
+        return true;
+    };
+
+    window.refreshCloneSummary = function() {
+        var box = document.getElementById('clone-summary-box');
+        if (!box) return;
+        var enabled = document.getElementById('clone-crop-enabled').checked;
+        var w = document.getElementById('clone-crop-width').value;
+        var h = document.getElementById('clone-crop-height').value;
+        var x = document.getElementById('clone-crop-x').value;
+        var y = document.getElementById('clone-crop-y').value;
+        var minPct = document.getElementById('clone-min-area-pct').value;
+
+        var isNew = document.getElementById('clone-dest-new').checked;
+        var destLabel = isNew
+            ? 'Novo Projeto: "' + document.getElementById('clone-dest-new-name').value.trim() + '"'
+            : 'Projeto Existente: #' + document.getElementById('clone-dest-existing-id').value;
+        var prefix = document.getElementById('clone-task-prefix').value.trim() || '(sem prefixo)';
+        var incEmpty = document.getElementById('clone-include-empty').checked ? 'Sim' : 'Não (ignorar frames sem labels no recorte)';
+
+        var treatmentDesc = enabled
+            ? 'Recorte ' + w + '×' + h + ' em (X=' + x + ', Y=' + y + ') · Área mínima p/ manter label: ' + minPct + '%'
+            : 'Sem recorte (cópia direta das imagens e labels originais)';
+
+        var classesHtml = (window.CLONE_CLASSES_LIST || []).map(function(c) {
+            return '<span class="badge bg-secondary-subtle text-dark border me-1">' + c.name + ': ' + c.count + '</span>';
+        }).join('') || '<span class="text-muted">0 labels</span>';
+
+        box.innerHTML =
+            '<ul class="mb-0 small">' +
+                '<li><strong>Projeto Origem:</strong> ' + window.CLONE_SOURCE_PROJECT_NAME + ' (#' + window.CLONE_SOURCE_PROJECT_ID + ') — ' + window.CLONE_SELECTED_TASK_IDS.length + ' task(s), ' + window.CLONE_TOTAL_FRAMES + ' imagens (' + window.CLONE_ANNOTATED_FRAMES + ' anotadas, ' + window.CLONE_EMPTY_FRAMES + ' sem classe), ' + window.CLONE_TOTAL_SHAPES + ' labels</li>' +
+                '<li class="my-1"><strong>Labels por Classe:</strong> ' + classesHtml + '<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">Sem classe: ' + window.CLONE_EMPTY_FRAMES + ' foto(s)</span></li>' +
+                '<li><strong>Tratamento:</strong> ' + treatmentDesc + '</li>' +
+                '<li><strong>Destino:</strong> ' + destLabel + '</li>' +
+                '<li><strong>Prefixo de Tasks:</strong> ' + prefix + '</li>' +
+                '<li><strong>Manter frames vazios:</strong> ' + incEmpty + '</li>' +
+            '</ul>';
+    };
+
+    function setCloneSampleImage(dataUrl, statusText) {
+        cloneLastImageDataUrl = dataUrl;
+        cloneImgLoaded = false;
+        var statusEl = document.getElementById('clone-ref-source-status');
+        var modalInfoEl = document.getElementById('clone-modal-img-info');
+        var inlineRow = document.getElementById('clone-inline-preview-row');
+        var inlineImg = document.getElementById('clone-inline-ref-img');
+        if (statusEl) statusEl.textContent = statusText;
+        if (modalInfoEl) modalInfoEl.textContent = statusText;
+        if (inlineImg && inlineRow) {
+            inlineImg.src = dataUrl;
+            inlineRow.classList.remove('d-none');
+        }
+
+        cloneRefImg = new Image();
+        cloneRefImg.onload = function() {
+            cloneImgLoaded = true;
+            var fullInfo = statusText + ' · Clique ou arraste na imagem para posicionar o recorte.';
+            if (modalInfoEl) modalInfoEl.textContent = fullInfo;
+            window.redrawCloneCropCanvas();
+        };
+        cloneRefImg.onerror = function() {
+            if (modalInfoEl) modalInfoEl.textContent = '❌ Falha ao decodificar imagem de referência.';
+        };
+        cloneRefImg.src = dataUrl;
+    }
+
+    window.onCloneTaskRefChange = function() {
+        cloneCvatFrameIdx = 0;
+        var mainSel = document.getElementById('clone-ref-cvat-task-select');
+        var modalSel = document.getElementById('modal-clone-task-select');
+        if (mainSel && modalSel) modalSel.value = mainSel.value;
+    };
+
+    window.onCloneCameraSelectChange = function() {
+        var mainSel = document.getElementById('clone-ref-camera-select');
+        var modalSel = document.getElementById('modal-clone-camera-select');
+        if (mainSel && modalSel) modalSel.value = mainSel.value;
+        if (!mainSel || !mainSel.value) return;
+
+        var opt = mainSel.options[mainSel.selectedIndex];
+        if (opt && opt.getAttribute('data-crop-enabled') === 'true' && !savedCloneConfig.crop_confirmed) {
+            var cw = parseInt(opt.getAttribute('data-crop-w') || '', 10);
+            var ch = parseInt(opt.getAttribute('data-crop-h') || '', 10);
+            var cx = parseInt(opt.getAttribute('data-crop-x') || '0', 10) || 0;
+            var cy = parseInt(opt.getAttribute('data-crop-y') || '0', 10) || 0;
+            if (!isNaN(cw) && !isNaN(ch) && cw >= 32 && ch >= 32) {
+                document.getElementById('clone-crop-width').value = cw;
+                document.getElementById('clone-crop-height').value = ch;
+                document.getElementById('clone-crop-x').value = cx;
+                document.getElementById('clone-crop-y').value = cy;
+            }
+        }
+    };
+
+    window.loadCloneCvatSampleFrame = async function(advance) {
+        var taskSel = document.getElementById('clone-ref-cvat-task-select');
+        var taskId = taskSel ? parseInt(taskSel.value, 10) : (window.CLONE_SELECTED_TASK_IDS[0] || 0);
+        if (!taskId) return false;
+
+        cloneCvatFrameIdx = advance ? (cloneCvatFrameIdx + 1) : Math.max(0, cloneCvatFrameIdx);
+        var statusEl = document.getElementById('clone-ref-source-status');
+        var modalInfoEl = document.getElementById('clone-modal-img-info');
+        if (statusEl) statusEl.textContent = '⏳ Carregando frame da Task CVAT #' + taskId + '...';
+        if (modalInfoEl) modalInfoEl.textContent = '⏳ Carregando frame da Task CVAT #' + taskId + '...';
+
+        try {
+            var url = '/training/sample-frame?project_id=' + encodeURIComponent(window.CLONE_SOURCE_PROJECT_ID) +
+                '&task_id=' + encodeURIComponent(taskId) +
+                '&task_ids=' + encodeURIComponent(window.CLONE_SELECTED_TASK_IDS.join(',')) +
+                '&frame_index=' + encodeURIComponent(cloneCvatFrameIdx);
+            var resp = await fetch(url);
+            var data = await resp.json();
+            if (!data.success || !data.image_base64) {
+                var errMsg = '❌ Erro ao buscar frame CVAT: ' + (data.error || 'falha desconhecida');
+                if (statusEl) statusEl.textContent = errMsg;
+                if (modalInfoEl) modalInfoEl.textContent = errMsg;
+                return false;
+            }
+            var label = 'Fonte ativa: Task CVAT #' + data.task_id + ' (' + data.task_name + ') · Frame ' + data.actual_frame + ' (' + data.width + '×' + data.height + 'px)';
+            setCloneSampleImage(data.image_base64, label);
+            return true;
+        } catch (err) {
+            var failMsg = '❌ Erro ao carregar frame CVAT: ' + err;
+            if (statusEl) statusEl.textContent = failMsg;
+            if (modalInfoEl) modalInfoEl.textContent = failMsg;
+            return false;
+        }
+    };
+
+    async function captureCameraBySelect(selectEl, buttonEl, defaultBtnText) {
+        var camUrl = (selectEl && selectEl.value ? selectEl.value : '').trim();
+        if (!camUrl) {
+            alert('Selecione uma câmera cadastrada do projeto antes de capturar.');
+            return false;
+        }
+        var opt = selectEl.options[selectEl.selectedIndex];
+        var camName = (opt && opt.getAttribute('data-cam-name')) || 'Câmera';
+        var statusEl = document.getElementById('clone-ref-source-status');
+        var modalInfoEl = document.getElementById('clone-modal-img-info');
+        if (buttonEl) { buttonEl.disabled = true; buttonEl.textContent = '⏳ Capturando...'; }
+        if (statusEl) statusEl.textContent = '⏳ Capturando snapshot ao vivo de ' + camName + '...';
+        if (modalInfoEl) modalInfoEl.textContent = '⏳ Capturando snapshot ao vivo de ' + camName + '...';
+
+        try {
+            var resp = await fetch('/training/camera-snapshot', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    direct_url: camUrl,
+                    camera_name: camName,
+                    use_rtsp: camUrl.toLowerCase().indexOf('rtsp://') === 0
+                })
+            });
+            var data = await resp.json();
+            if (!data.success || !data.image_base64) {
+                var errTxt = '❌ Falha ao capturar câmera ' + camName + ': ' + (data.error || 'sem resposta');
+                if (statusEl) statusEl.textContent = errTxt;
+                if (modalInfoEl) modalInfoEl.textContent = errTxt;
+                return false;
+            }
+            var imgTmp = new Image();
+            await new Promise(function(resolve) {
+                imgTmp.onload = resolve;
+                imgTmp.onerror = resolve;
+                imgTmp.src = data.image_base64;
+            });
+            var w = imgTmp.naturalWidth || 1920;
+            var h = imgTmp.naturalHeight || 1080;
+            var label = 'Fonte ativa: Câmera "' + camName + '" (' + w + '×' + h + 'px)';
+            setCloneSampleImage(data.image_base64, label);
+            return true;
+        } catch (err) {
+            var failTxt = '❌ Erro ao capturar câmera ' + camName + ': ' + err;
+            if (statusEl) statusEl.textContent = failTxt;
+            if (modalInfoEl) modalInfoEl.textContent = failTxt;
+            return false;
+        } finally {
+            if (buttonEl) { buttonEl.disabled = false; buttonEl.textContent = defaultBtnText; }
+        }
+    }
+
+    window.loadCloneCameraSnapshot = async function() {
+        var sel = document.getElementById('clone-ref-camera-select');
+        var btn = document.getElementById('btn-clone-capture-cam');
+        var modalSel = document.getElementById('modal-clone-camera-select');
+        if (sel && modalSel) modalSel.value = sel.value;
+        return await captureCameraBySelect(sel, btn, '📷 Capturar');
+    };
+
+    window.syncTaskFromModalAndLoad = async function(advance) {
+        var modalSel = document.getElementById('modal-clone-task-select');
+        var mainSel = document.getElementById('clone-ref-cvat-task-select');
+        if (modalSel && mainSel) mainSel.value = modalSel.value;
+        return await window.loadCloneCvatSampleFrame(advance);
+    };
+
+    window.syncCameraFromModalAndLoad = async function() {
+        var modalSel = document.getElementById('modal-clone-camera-select');
+        var mainSel = document.getElementById('clone-ref-camera-select');
+        var btn = document.getElementById('btn-modal-clone-capture-cam');
+        if (modalSel && mainSel) mainSel.value = modalSel.value;
+        return await captureCameraBySelect(modalSel, btn, '📷 Capturar');
+    };
+
+    window.loadCloneLocalReferenceFile = function(input) {
+        if (!input.files || !input.files[0]) return;
+        var file = input.files[0];
+        var reader = new FileReader();
+        reader.onload = function(e) {
+            var tmp = new Image();
+            tmp.onload = function() {
+                setCloneSampleImage(
+                    e.target.result,
+                    'Fonte ativa: Arquivo local "' + file.name + '" (' + tmp.naturalWidth + '×' + tmp.naturalHeight + 'px)'
+                );
+            };
+            tmp.src = e.target.result;
+        };
+        reader.readAsDataURL(file);
+    };
+
+    window.openCloneCropModal = async function() {
+        var btn = document.getElementById('btn-open-clone-crop-modal');
+        document.getElementById('modal-clone-w').value = document.getElementById('clone-crop-width').value || '640';
+        document.getElementById('modal-clone-h').value = document.getElementById('clone-crop-height').value || '640';
+        document.getElementById('modal-clone-x').value = document.getElementById('clone-crop-x').value || '0';
+        document.getElementById('modal-clone-y').value = document.getElementById('clone-crop-y').value || '0';
+
+        cloneShowingPreview = false;
+        document.getElementById('clone-crop-canvas').style.display = 'inline-block';
+        document.getElementById('clone-crop-preview-canvas').style.display = 'none';
+
+        var modalEl = document.getElementById('cloneCropModal');
+        if (modalEl && window.bootstrap) {
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        }
+
+        if (!cloneLastImageDataUrl) {
+            if (btn) { btn.disabled = true; btn.textContent = '⏳ Carregando imagem...'; }
+            try {
+                var camSel = document.getElementById('clone-ref-camera-select');
+                if (camSel && camSel.value) {
+                    await window.loadCloneCameraSnapshot();
+                } else {
+                    await window.loadCloneCvatSampleFrame(false);
+                }
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '🎯 Escolher Região Visualmente'; }
+            }
+        } else {
+            window.redrawCloneCropCanvas();
+        }
+    };
+
+    window.applyCloneModalPreset = function(w, h) {
+        document.getElementById('modal-clone-w').value = w;
+        document.getElementById('modal-clone-h').value = h;
+        window.redrawCloneCropCanvas();
+    };
+
+    function getClampedCropRect() {
+        var imgW = cloneImgLoaded ? cloneRefImg.naturalWidth : 1920;
+        var imgH = cloneImgLoaded ? cloneRefImg.naturalHeight : 1080;
+        var w = Math.max(32, Math.min(parseInt(document.getElementById('modal-clone-w').value || '640', 10) || 640, imgW));
+        var h = Math.max(32, Math.min(parseInt(document.getElementById('modal-clone-h').value || '640', 10) || 640, imgH));
+        var x = Math.max(0, Math.min(parseInt(document.getElementById('modal-clone-x').value || '0', 10) || 0, Math.max(0, imgW - w)));
+        var y = Math.max(0, Math.min(parseInt(document.getElementById('modal-clone-y').value || '0', 10) || 0, Math.max(0, imgH - h)));
+        return { x: x, y: y, w: w, h: h, imgW: imgW, imgH: imgH };
+    }
+
+    window.redrawCloneCropCanvas = function() {
+        if (!cloneImgLoaded) return;
+        var canvas = document.getElementById('clone-crop-canvas');
+        if (!canvas) return;
+        var ctx = canvas.getContext('2d');
+        canvas.width = cloneRefImg.naturalWidth;
+        canvas.height = cloneRefImg.naturalHeight;
+
+        var rect = getClampedCropRect();
+        var x = rect.x, y = rect.y, w = rect.w, h = rect.h;
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(cloneRefImg, 0, 0);
+
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+        ctx.fillRect(0, 0, canvas.width, y);
+        ctx.fillRect(0, y, x, h);
+        ctx.fillRect(x + w, y, canvas.width - (x + w), h);
+        ctx.fillRect(0, y + h, canvas.width, canvas.height - (y + h));
+
+        ctx.strokeStyle = '#00ff88';
+        ctx.lineWidth = Math.max(3, Math.round(canvas.width / 350));
+        ctx.strokeRect(x, y, w, h);
+
+        if (cloneShowingPreview) {
+            renderClonePreviewCanvas(x, y, w, h);
+        }
+    };
+
+    function renderClonePreviewCanvas(x, y, w, h) {
+        var pCanvas = document.getElementById('clone-crop-preview-canvas');
+        pCanvas.width = w;
+        pCanvas.height = h;
+        var pCtx = pCanvas.getContext('2d');
+        pCtx.drawImage(cloneRefImg, x, y, w, h, 0, 0, w, h);
+    }
+
+    window.toggleClonePreviewResult = function() {
+        if (!cloneImgLoaded) return;
+        cloneShowingPreview = !cloneShowingPreview;
+        var mainC = document.getElementById('clone-crop-canvas');
+        var prevC = document.getElementById('clone-crop-preview-canvas');
+        if (cloneShowingPreview) {
+            var rect = getClampedCropRect();
+            renderClonePreviewCanvas(rect.x, rect.y, rect.w, rect.h);
+            mainC.style.display = 'none';
+            prevC.style.display = 'inline-block';
+        } else {
+            prevC.style.display = 'none';
+            mainC.style.display = 'inline-block';
+            window.redrawCloneCropCanvas();
+        }
+    };
+
+    var canvas = document.getElementById('clone-crop-canvas');
+    if (canvas) {
+        var toImageCoords = function(evt) {
+            var r = canvas.getBoundingClientRect();
+            var scaleX = canvas.width / (r.width || 1);
+            var scaleY = canvas.height / (r.height || 1);
+            return {
+                cx: Math.round((evt.clientX - r.left) * scaleX),
+                cy: Math.round((evt.clientY - r.top) * scaleY)
+            };
+        };
+        canvas.addEventListener('mousedown', function(evt) {
+            if (!cloneImgLoaded) return;
+            var pt = toImageCoords(evt);
+            var rect = getClampedCropRect();
+            cloneDragging = true;
+            if (pt.cx >= rect.x && pt.cx <= rect.x + rect.w && pt.cy >= rect.y && pt.cy <= rect.y + rect.h) {
+                cloneDragOffsetX = pt.cx - rect.x;
+                cloneDragOffsetY = pt.cy - rect.y;
+            } else {
+                cloneDragOffsetX = Math.round(rect.w / 2);
+                cloneDragOffsetY = Math.round(rect.h / 2);
+                var nx = Math.max(0, Math.min(pt.cx - cloneDragOffsetX, rect.imgW - rect.w));
+                var ny = Math.max(0, Math.min(pt.cy - cloneDragOffsetY, rect.imgH - rect.h));
+                document.getElementById('modal-clone-x').value = nx;
+                document.getElementById('modal-clone-y').value = ny;
+                window.redrawCloneCropCanvas();
+            }
+        });
+        window.addEventListener('mousemove', function(evt) {
+            if (!cloneDragging || !cloneImgLoaded) return;
+            var pt = toImageCoords(evt);
+            var rect = getClampedCropRect();
+            var nx = Math.max(0, Math.min(pt.cx - cloneDragOffsetX, rect.imgW - rect.w));
+            var ny = Math.max(0, Math.min(pt.cy - cloneDragOffsetY, rect.imgH - rect.h));
+            document.getElementById('modal-clone-x').value = nx;
+            document.getElementById('modal-clone-y').value = ny;
+            window.redrawCloneCropCanvas();
+        });
+        window.addEventListener('mouseup', function() {
+            cloneDragging = false;
+        });
+    }
+
+    var modalEl = document.getElementById('cloneCropModal');
+    if (modalEl) {
+        modalEl.addEventListener('shown.bs.modal', function() {
+            window.redrawCloneCropCanvas();
+        });
+    }
+
+    window.confirmCloneCropSelection = function() {
+        var rect = getClampedCropRect();
+        document.getElementById('clone-crop-width').value = rect.w;
+        document.getElementById('clone-crop-height').value = rect.h;
+        document.getElementById('clone-crop-x').value = rect.x;
+        document.getElementById('clone-crop-y').value = rect.y;
+        savedCloneConfig.crop_width = String(rect.w);
+        savedCloneConfig.crop_height = String(rect.h);
+        savedCloneConfig.crop_x = String(rect.x);
+        savedCloneConfig.crop_y = String(rect.y);
+        savedCloneConfig.crop_confirmed = true;
+
+        var badge = document.getElementById('clone-crop-confirm-badge');
+        if (badge) {
+            badge.innerHTML = '✅ Recorte confirmado: <strong>' + rect.w + '×' + rect.h + '</strong> na posição <strong>(X=' + rect.x + ', Y=' + rect.y + ')</strong>.';
+            badge.className = 'small text-success mt-3';
+        }
+        var el = document.getElementById('cloneCropModal');
+        if (el && window.bootstrap) {
+            bootstrap.Modal.getOrCreateInstance(el).hide();
+        }
+    };
+
+    window.startCloneJob = async function() {
+        if (!window.validateCloneStep3AndAdvance(5) || !window.validateCloneStep4AndAdvance()) return;
+
+        var btn = document.getElementById('btn-start-clone-job');
+        btn.disabled = true;
+
+        var cropEnabled = document.getElementById('clone-crop-enabled').checked;
+        var minPct = parseFloat(document.getElementById('clone-min-area-pct').value || '15');
+
+        var payload = {
+            source_project_id: window.CLONE_SOURCE_PROJECT_ID,
+            task_ids: window.CLONE_SELECTED_TASK_IDS,
+            destination_mode: savedCloneConfig.destination_mode,
+            destination_project_id: savedCloneConfig.destination_mode === 'existing'
+                ? parseInt(savedCloneConfig.destination_project_id, 10)
+                : null,
+            destination_project_name: savedCloneConfig.destination_mode === 'new'
+                ? savedCloneConfig.destination_project_name
+                : null,
+            destination_organization: savedCloneConfig.destination_mode === 'new'
+                ? savedCloneConfig.destination_organization
+                : '',
+            task_name_prefix: savedCloneConfig.task_name_prefix || '',
+            include_empty_frames: !!savedCloneConfig.include_empty_frames,
+            min_area_ratio: Math.max(0.0, Math.min(1.0, minPct / 100.0)),
+            treatment: {
+                crop_enabled: cropEnabled,
+                crop_x: parseInt(document.getElementById('clone-crop-x').value || '0', 10),
+                crop_y: parseInt(document.getElementById('clone-crop-y').value || '0', 10),
+                crop_width: parseInt(document.getElementById('clone-crop-width').value || '640', 10),
+                crop_height: parseInt(document.getElementById('clone-crop-height').value || '640', 10)
+            }
+        };
+
+        try {
+            var resp = await fetch('/dataset-tools/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            var data = await resp.json().catch(function() { return {}; });
+            if (!resp.ok) {
+                alert('Erro ao iniciar clonagem: ' + (data.detail || resp.statusText));
+                btn.disabled = false;
+                return;
+            }
+            window.location.href = data.redirect_url || ('/jobs?job_id=' + data.job_id);
+        } catch (err) {
+            alert('Falha de comunicação ao iniciar clonagem: ' + err);
+            btn.disabled = false;
+        }
+    };
+})();
+</script>

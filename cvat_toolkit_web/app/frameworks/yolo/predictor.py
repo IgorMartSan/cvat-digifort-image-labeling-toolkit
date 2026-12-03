@@ -11,9 +11,59 @@ from cvat_sdk.core.proxies.annotations import AnnotationUpdateAction
 from PIL import Image
 
 from app.core.base_framework import BasePredictor
-from app.core.config import LOGS_DIR
+from app.core.config import LOGS_DIR, MODELS_DIR
 from app.frameworks.yolo.annotations import _value, shapes_from
 from app.frameworks.yolo.dataset import get_cached_frame_bytes
+
+
+def resolve_model_checkpoint_path(model_checkpoint: str) -> Path:
+    """Resolve um identificador ('mode/run_name') ou caminho para o arquivo best.pt existente."""
+    raw = (model_checkpoint or "").strip()
+    if not raw:
+        raise FileNotFoundError("Checkpoint de modelo não informado.")
+
+    ckpt_path = Path(raw)
+    if ckpt_path.is_file():
+        return ckpt_path
+
+    parts = raw.split("/", 1)
+    if len(parts) == 2:
+        cand = MODELS_DIR / parts[0] / parts[1] / "best.pt"
+        if cand.is_file():
+            return cand
+        cand_tw = MODELS_DIR / parts[0] / parts[1] / "training" / "weights" / "best.pt"
+        if cand_tw.is_file():
+            return cand_tw
+
+    raise FileNotFoundError(f"Checkpoint não encontrado: {model_checkpoint}")
+
+
+def get_model_labels_info(model_checkpoint: str) -> Dict[str, Any]:
+    """Carrega o checkpoint informado e retorna suas labels cadastradas e modo."""
+    ckpt_path = resolve_model_checkpoint_path(model_checkpoint)
+    predictor = YoloPredictor()
+    model = predictor.load_model(ckpt_path)
+
+    mode = "detection"
+    metadata_file = ckpt_path.parent / "metadata.json"
+    if metadata_file.is_file():
+        try:
+            meta = json.loads(metadata_file.read_text(encoding="utf-8"))
+            mode = str(meta.get("mode") or "detection")
+        except Exception:
+            pass
+
+    names = getattr(model, "names", {}) or {}
+    if isinstance(names, list):
+        labels = [{"id": idx, "name": str(name)} for idx, name in enumerate(names)]
+    else:
+        labels = [{"id": int(k), "name": str(v)} for k, v in sorted(names.items(), key=lambda kv: int(kv[0]))]
+
+    return {
+        "checkpoint_path": str(ckpt_path),
+        "mode": mode,
+        "labels": labels,
+    }
 
 
 def existing_annotations(task: Any) -> Tuple[Set[int], Dict[int, List[int]], bool]:

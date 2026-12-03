@@ -13,13 +13,17 @@ from app.core.cvat import get_project_tasks_summary, list_projects
 from app.core.events import sse_manager
 from app.core.templates import templates
 from app.frameworks.yolo.trainer import list_available_models
+from app.modules.acquisition.schemas import TestSnapshotRequest
+from app.modules.acquisition.service import test_camera_snapshot_service
 from app.modules.training.schemas import StartTrainRequest
 from app.modules.training.service import (
     analyze_dataset_service,
     current_train_status,
     delete_trained_model_service,
     get_model_details_service,
+    get_training_sample_frame_service,
     group_models_by_project,
+    list_project_camera_sources_service,
     list_trained_models_service,
     start_training_job,
 )
@@ -140,6 +144,7 @@ async def analyze_tasks(
         stats = analyze_dataset_service(project_id, task_ids)
         available_models = list_available_models()
         available_models_by_project = group_models_by_project(available_models)
+        camera_sources = list_project_camera_sources_service(project_id)
         return templates.TemplateResponse(
             request=request,
             name="training/templates/_analysis_card.html",
@@ -149,12 +154,37 @@ async def analyze_tasks(
                 "stats": stats,
                 "available_models": available_models,
                 "available_models_by_project": available_models_by_project,
+                "camera_sources": camera_sources,
             },
         )
     except Exception as exc:
         return HTMLResponse(
             f'<div class="alert alert-danger py-2 my-2 small">Erro na análise: {exc}</div>'
         )
+
+
+@router.get("/sample-frame")
+async def training_sample_frame(
+    project_id: int = Query(...),
+    task_ids: str = Query(""),
+    task_id: Optional[int] = Query(None),
+    frame_index: int = Query(0, ge=0),
+):
+    parsed_ids = [int(t.strip()) for t in task_ids.split(",") if t.strip().isdigit()]
+    try:
+        return get_training_sample_frame_service(
+            project_id=project_id,
+            task_ids=parsed_ids,
+            task_id=task_id,
+            frame_index=frame_index,
+        )
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+
+
+@router.post("/camera-snapshot")
+async def training_camera_snapshot(req: TestSnapshotRequest):
+    return test_camera_snapshot_service(req)
 
 
 @router.post("/start")

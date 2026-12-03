@@ -142,6 +142,11 @@
                                         {{ m.task_ids|length }} tarefa(s)
                                     </span>
                                     {% endif %}
+                                    {% if m.treatment and m.treatment.crop_enabled %}
+                                    <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle font-monospace" style="font-size: 0.7rem;">
+                                        ✂️ {{ m.treatment.crop_width }}×{{ m.treatment.crop_height }} ({{ m.treatment.crop_x }}, {{ m.treatment.crop_y }})
+                                    </span>
+                                    {% endif %}
                                 </div>
                                 <div class="mt-1 d-flex flex-wrap gap-1">
                                     {% if m.labels %}

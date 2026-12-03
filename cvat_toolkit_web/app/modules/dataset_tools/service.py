@@ -1,0 +1,512 @@
+from __future__ import annotations
+
+import io
+import logging
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from cvat_sdk import models
+from cvat_sdk.core.proxies.annotations import AnnotationUpdateAction
+from cvat_sdk.core.proxies.tasks import ResourceType
+from PIL import Image, ImageOps
+
+from app.core.cvat import get_cvat_client, list_organizations
+from app.core.job_queue import Job, JobQueueManager, job_queue
+from app.frameworks.yolo.annotations import (
+    _value,
+    clip_polygon_to_rect,
+    clip_rectangle_to_rect,
+    shapes_from,
+)
+from app.frameworks.yolo.dataset import get_cached_frame_bytes, resolve_crop_box
+from app.modules.dataset_tools.schemas import StartCloneProjectRequest
+
+logger = logging.getLogger("cvat_toolkit.dataset_tools")
+
+ANNOTATION_BATCH_SIZE = 500
+
+
+class CloneCancelledError(RuntimeError):
+    """Raised when a dataset clone job is cancelled by the user."""
+
+
+def _extract_shape_type(shape: Any) -> str:
+    raw_type = _value(shape, "type", "")
+    raw_val = getattr(raw_type, "value", raw_type)
+    return str(raw_val).strip().lower()
+
+
+def _extract_label_type(label: Any) -> str:
+    raw_type = _value(label, "type", "any")
+    raw_val = getattr(raw_type, "value", raw_type)
+    val = str(raw_val or "any").strip().lower()
+    return val or "any"
+
+
+def _build_patched_label_request(
+    name: str,
+    color: Optional[str] = None,
+    label_type: Optional[str] = None,
+    label_id: Optional[int] = None,
+) -> models.PatchedLabelRequest:
+    kwargs: Dict[str, Any] = {"name": name}
+    if label_id is not None:
+        kwargs["id"] = int(label_id)
+    if color:
+        kwargs["color"] = str(color)
+    if label_type:
+        kwargs["type"] = str(label_type)
+    return models.PatchedLabelRequest(**kwargs)
+
+
+def _resolve_organization_slug(client: Any, org_value: str) -> str:
+    cleaned = (org_value or "").strip()
+    if not cleaned:
+        try:
+            client.organization_slug = ""
+        except Exception:
+            pass
+        return ""
+
+    slug = cleaned
+    try:
+        for org in list_organizations():
+            if cleaned == str(org.get("id")) or cleaned == str(org.get("slug")) or cleaned == str(org.get("name")):
+                slug = str(org.get("slug") or cleaned)
+                break
+    except Exception:
+        slug = cleaned
+
+    try:
+        client.organization_slug = slug
+    except Exception:
+        pass
+    return slug
+
+
+def _extract_source_labels(source_project: Any, source_tasks: List[Any]) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]]]:
+    id_to_spec: Dict[int, Dict[str, Any]] = {}
+    ordered_specs: List[Dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    raw_labels: List[Any] = []
+    try:
+        raw_labels.extend(source_project.get_labels() or [])
+    except Exception:
+        pass
+
+    if not raw_labels:
+        for task in source_tasks:
+            try:
+                raw_labels.extend(task.get_labels() or [])
+            except Exception:
+                continue
+
+    for lbl in raw_labels:
+        lbl_id = _value(lbl, "id")
+        name = str(_value(lbl, "name", "") or "").strip()
+        if lbl_id is None or not name:
+            continue
+        spec = {
+            "id": int(lbl_id),
+            "name": name,
+            "color": _value(lbl, "color", None),
+            "type": _extract_label_type(lbl),
+        }
+        id_to_spec[int(lbl_id)] = spec
+        key = name.lower()
+        if key not in seen_names:
+            seen_names.add(key)
+            ordered_specs.append(spec)
+
+    return id_to_spec, ordered_specs
+
+
+def _ensure_destination_project_and_labels(
+    client: Any,
+    req: StartCloneProjectRequest,
+    source_specs: List[Dict[str, Any]],
+    log_fn: Callable[[str], None],
+) -> Tuple[int, str, Dict[str, int]]:
+    if req.destination_mode == "new":
+        org_slug = _resolve_organization_slug(client, req.destination_organization)
+        label_reqs = [
+            _build_patched_label_request(
+                name=spec["name"],
+                color=spec.get("color"),
+                label_type=spec.get("type"),
+            )
+            for spec in source_specs
+        ]
+        log_fn(
+            f"Criando novo projeto CVAT '{req.destination_project_name}' "
+            f"(org: '{org_slug or 'pessoal'}', {len(label_reqs)} classes)..."
+        )
+        created_project = client.projects.create(
+            models.ProjectWriteRequest(
+                name=req.destination_project_name,
+                labels=label_reqs,
+            )
+        )
+        dest_labels = created_project.get_labels()
+        name_to_id = {
+            str(_value(lbl, "name", "")).strip().lower(): int(_value(lbl, "id"))
+            for lbl in dest_labels
+            if _value(lbl, "id") is not None and str(_value(lbl, "name", "")).strip()
+        }
+        return int(created_project.id), str(_value(created_project, "name", req.destination_project_name)), name_to_id
+
+    dest_project = client.projects.retrieve(int(req.destination_project_id))
+    dest_org = _value(dest_project, "organization", None)
+    dest_org_slug = str(_value(dest_org, "slug", "") or "").strip() if dest_org else ""
+    try:
+        client.organization_slug = dest_org_slug
+    except Exception:
+        pass
+
+    existing_labels = list(dest_project.get_labels() or [])
+    existing_by_name = {
+        str(_value(lbl, "name", "")).strip().lower(): lbl
+        for lbl in existing_labels
+        if _value(lbl, "id") is not None and str(_value(lbl, "name", "")).strip()
+    }
+
+    missing_specs = [spec for spec in source_specs if spec["name"].lower() not in existing_by_name]
+    if missing_specs:
+        log_fn(
+            f"Adicionando {len(missing_specs)} classe(s) ausente(s) ao projeto destino "
+            f"'{_value(dest_project, 'name', dest_project.id)}': "
+            f"{', '.join(s['name'] for s in missing_specs)}"
+        )
+        patched_labels = [
+            _build_patched_label_request(
+                label_id=int(_value(lbl, "id")),
+                name=str(_value(lbl, "name", "")).strip(),
+                color=_value(lbl, "color", None),
+                label_type=_extract_label_type(lbl),
+            )
+            for lbl in existing_labels
+            if _value(lbl, "id") is not None and str(_value(lbl, "name", "")).strip()
+        ]
+        patched_labels.extend(
+            _build_patched_label_request(
+                name=spec["name"],
+                color=spec.get("color"),
+                label_type=spec.get("type"),
+            )
+            for spec in missing_specs
+        )
+        dest_project.update(models.PatchedProjectWriteRequest(labels=patched_labels))
+        existing_labels = list(dest_project.get_labels() or [])
+
+    name_to_id = {
+        str(_value(lbl, "name", "")).strip().lower(): int(_value(lbl, "id"))
+        for lbl in existing_labels
+        if _value(lbl, "id") is not None and str(_value(lbl, "name", "")).strip()
+    }
+    return int(dest_project.id), str(_value(dest_project, "name", f"Projeto #{dest_project.id}")), name_to_id
+
+
+def _clip_shape_to_crop(
+    shape: Any,
+    crop_box: Tuple[int, int, int, int],
+    min_area_ratio: float,
+) -> Optional[Tuple[str, List[float]]]:
+    shape_type = _extract_shape_type(shape)
+    points = [float(p) for p in (_value(shape, "points", []) or [])]
+    rx1, ry1, rx2, ry2 = crop_box
+
+    if shape_type == "polygon":
+        clipped = clip_polygon_to_rect(points, rx1, ry1, rx2, ry2, min_area_ratio=min_area_ratio)
+        if clipped is None:
+            return None
+        return ("polygon", clipped)
+
+    if shape_type == "rectangle":
+        clipped = clip_rectangle_to_rect(points, rx1, ry1, rx2, ry2, min_area_ratio=min_area_ratio)
+        if clipped is None:
+            return None
+        return ("rectangle", clipped)
+
+    return None
+
+
+def _crop_frame_to_jpeg(
+    raw_bytes: bytes,
+    treatment: Optional[Dict[str, Any]],
+) -> Tuple[bytes, Tuple[int, int, int, int], Tuple[int, int]]:
+    with Image.open(io.BytesIO(raw_bytes)) as img_raw:
+        img = ImageOps.exif_transpose(img_raw)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img_w, img_h = img.size
+        if treatment and bool(treatment.get("crop_enabled")):
+            crop_box = resolve_crop_box(img_w, img_h, treatment)
+        else:
+            crop_box = (0, 0, img_w, img_h)
+
+        rx1, ry1, rx2, ry2 = crop_box
+        cropped = img if crop_box == (0, 0, img_w, img_h) else img.crop(crop_box)
+        buf = io.BytesIO()
+        cropped.save(buf, format="JPEG", quality=95, subsampling=0)
+        return buf.getvalue(), crop_box, (rx2 - rx1, ry2 - ry1)
+
+
+def _group_shapes_by_frame(annotations: Any) -> Dict[int, List[Any]]:
+    grouped: Dict[int, List[Any]] = {}
+    for shape in shapes_from(annotations):
+        frame_idx = int(_value(shape, "frame", -1))
+        if frame_idx >= 0:
+            grouped.setdefault(frame_idx, []).append(shape)
+    return grouped
+
+
+def _prepare_cloned_task_dir(
+    source_task: Any,
+    out_dir: Path,
+    req: StartCloneProjectRequest,
+    source_id_to_spec: Dict[int, Dict[str, Any]],
+    dest_name_to_id: Dict[str, int],
+    is_cancelled: Callable[[], bool],
+) -> Tuple[List[Path], List[models.LabeledShapeRequest], Dict[str, int]]:
+    meta = source_task.get_meta()
+    frames_meta = _value(meta, "frames", []) or []
+    num_frames = len(frames_meta) if frames_meta else int(_value(meta, "size", 0) or 0)
+    shapes_by_frame = _group_shapes_by_frame(source_task.get_annotations())
+
+    image_paths: List[Path] = []
+    shape_requests: List[models.LabeledShapeRequest] = []
+    stats = {
+        "source_frames": num_frames,
+        "copied_frames": 0,
+        "skipped_empty_frames": 0,
+        "source_shapes": sum(len(v) for v in shapes_by_frame.values()),
+        "copied_shapes": 0,
+        "dropped_outside_shapes": 0,
+        "unsupported_shapes": 0,
+    }
+
+    dest_frame_idx = 0
+    for src_frame_idx in range(num_frames):
+        if is_cancelled():
+            raise CloneCancelledError("Cancelado pelo usuário.")
+
+        raw_bytes = get_cached_frame_bytes(source_task, src_frame_idx)
+        jpeg_bytes, crop_box, _ = _crop_frame_to_jpeg(raw_bytes, req.treatment)
+
+        frame_shapes_reqs: List[models.LabeledShapeRequest] = []
+        for shape in shapes_by_frame.get(src_frame_idx, []):
+            shape_type = _extract_shape_type(shape)
+            if shape_type not in ("polygon", "rectangle"):
+                stats["unsupported_shapes"] += 1
+                continue
+
+            src_label_id = int(_value(shape, "label_id", -1))
+            src_spec = source_id_to_spec.get(src_label_id)
+            if not src_spec:
+                stats["dropped_outside_shapes"] += 1
+                continue
+
+            dest_label_id = dest_name_to_id.get(src_spec["name"].lower())
+            if dest_label_id is None:
+                stats["dropped_outside_shapes"] += 1
+                continue
+
+            clipped = _clip_shape_to_crop(shape, crop_box, req.min_area_ratio)
+            if clipped is None:
+                stats["dropped_outside_shapes"] += 1
+                continue
+
+            clipped_type, clipped_points = clipped
+            frame_shapes_reqs.append(
+                models.LabeledShapeRequest(
+                    type=clipped_type,
+                    frame=dest_frame_idx,
+                    label_id=dest_label_id,
+                    occluded=bool(_value(shape, "occluded", False)),
+                    outside=bool(_value(shape, "outside", False)),
+                    z_order=int(_value(shape, "z_order", 0) or 0),
+                    rotation=0.0,
+                    points=[round(float(v), 2) for v in clipped_points],
+                    source="manual",
+                )
+            )
+
+        if not frame_shapes_reqs and not req.include_empty_frames:
+            stats["skipped_empty_frames"] += 1
+            continue
+
+        img_path = out_dir / f"frame_{dest_frame_idx:06d}.jpg"
+        img_path.write_bytes(jpeg_bytes)
+        image_paths.append(img_path)
+        shape_requests.extend(frame_shapes_reqs)
+        stats["copied_frames"] += 1
+        stats["copied_shapes"] += len(frame_shapes_reqs)
+        dest_frame_idx += 1
+
+    return image_paths, shape_requests, stats
+
+
+def _upload_annotations_in_batches(
+    dest_task: Any,
+    shape_requests: List[models.LabeledShapeRequest],
+    batch_size: int = ANNOTATION_BATCH_SIZE,
+) -> None:
+    if not shape_requests:
+        return
+    for idx in range(0, len(shape_requests), batch_size):
+        chunk = shape_requests[idx : idx + batch_size]
+        dest_task.update_annotations(
+            models.PatchedLabeledDataRequest(shapes=chunk),
+            action=AnnotationUpdateAction.CREATE,
+        )
+
+
+def start_clone_project_job(req: StartCloneProjectRequest) -> Job:
+    target_label = (
+        f"Novo: {req.destination_project_name}"
+        if req.destination_mode == "new"
+        else f"Projeto #{req.destination_project_id}"
+    )
+    title = f"Clonar Dataset: Proj #{req.source_project_id} -> {target_label} ({len(req.task_ids)} tasks)"
+    return job_queue.enqueue(
+        job_type="dataset_clone",
+        title=title,
+        payload=req.model_dump(),
+    )
+
+
+def execute_clone_project_job_sync(job: Job, queue: JobQueueManager) -> Dict[str, Any]:
+    req = StartCloneProjectRequest(**job.payload)
+
+    def log(msg: str) -> None:
+        logger.info("[job:%s] %s", job.id, msg)
+        queue.append_log(job.id, msg)
+
+    def is_cancelled() -> bool:
+        return queue.is_cancel_requested(job.id)
+
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"cvat_clone_{job.id}_"))
+    try:
+        queue.update_job_progress(job.id, 5.0, "Conectando ao CVAT e validando projeto origem...")
+        log(f"Iniciando clonagem do projeto origem #{req.source_project_id} ({len(req.task_ids)} task(s)).")
+
+        with get_cvat_client() as client:
+            source_project = client.projects.retrieve(req.source_project_id)
+            source_tasks = [client.tasks.retrieve(tid) for tid in req.task_ids]
+            source_id_to_spec, ordered_specs = _extract_source_labels(source_project, source_tasks)
+
+            if not source_id_to_spec:
+                log("Aviso: Nenhuma label encontrada no projeto origem.")
+
+            queue.update_job_progress(job.id, 12.0, "Preparando projeto destino e sincronizando labels...")
+            dest_project_id, dest_project_name, dest_name_to_id = _ensure_destination_project_and_labels(
+                client, req, ordered_specs, log
+            )
+            log(f"Projeto destino pronto: '{dest_project_name}' (ID #{dest_project_id}).")
+
+            created_tasks: List[Dict[str, Any]] = []
+            totals = {
+                "tasks_created": 0,
+                "tasks_skipped_empty": 0,
+                "source_frames": 0,
+                "copied_frames": 0,
+                "skipped_empty_frames": 0,
+                "source_shapes": 0,
+                "copied_shapes": 0,
+                "dropped_outside_shapes": 0,
+                "unsupported_shapes": 0,
+            }
+
+            total_tasks = len(source_tasks)
+            for idx, source_task in enumerate(source_tasks):
+                if is_cancelled():
+                    raise CloneCancelledError("Cancelado pelo usuário.")
+
+                src_task_name = str(_value(source_task, "name", f"task_{source_task.id}") or f"task_{source_task.id}")
+                new_task_name = f"{req.task_name_prefix}{src_task_name}" if req.task_name_prefix else src_task_name
+
+                pct = 15.0 + (idx / max(total_tasks, 1)) * 80.0
+                queue.update_job_progress(
+                    job.id,
+                    pct,
+                    f"Processando task {idx + 1}/{total_tasks}: {src_task_name}...",
+                )
+
+                task_dir = tmp_root / f"task_{source_task.id}"
+                task_dir.mkdir(parents=True, exist_ok=True)
+
+                image_paths, shape_requests, task_stats = _prepare_cloned_task_dir(
+                    source_task=source_task,
+                    out_dir=task_dir,
+                    req=req,
+                    source_id_to_spec=source_id_to_spec,
+                    dest_name_to_id=dest_name_to_id,
+                    is_cancelled=is_cancelled,
+                )
+
+                for k, v in task_stats.items():
+                    totals[k] += v
+
+                if not image_paths:
+                    totals["tasks_skipped_empty"] += 1
+                    log(
+                        f"Task '{src_task_name}' (#{source_task.id}): 0 imagens restaram após recorte/filtro "
+                        f"({task_stats['skipped_empty_frames']} frames vazios pulados). Task não criada."
+                    )
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                    continue
+
+                dest_task = client.tasks.create(
+                    models.TaskWriteRequest(
+                        name=new_task_name,
+                        project_id=dest_project_id,
+                    )
+                )
+                dest_task.upload_data(
+                    resources=[str(p) for p in image_paths],
+                    resource_type=ResourceType.LOCAL,
+                    params={"image_quality": 95},
+                )
+                _upload_annotations_in_batches(dest_task, shape_requests)
+
+                totals["tasks_created"] += 1
+                created_tasks.append(
+                    {
+                        "source_task_id": int(source_task.id),
+                        "dest_task_id": int(dest_task.id),
+                        "name": new_task_name,
+                        "copied_frames": task_stats["copied_frames"],
+                        "copied_shapes": task_stats["copied_shapes"],
+                    }
+                )
+                log(
+                    f"Task '{new_task_name}' (#{dest_task.id}) criada: "
+                    f"{task_stats['copied_frames']}/{task_stats['source_frames']} frames, "
+                    f"{task_stats['copied_shapes']} anotações preservadas "
+                    f"({task_stats['dropped_outside_shapes']} fora do recorte)."
+                )
+                shutil.rmtree(task_dir, ignore_errors=True)
+
+        queue.update_job_progress(
+            job.id,
+            100.0,
+            f"Clonagem concluída: {totals['tasks_created']} task(s), {totals['copied_frames']} imagens.",
+        )
+        log(
+            f"Resumo final: {totals['tasks_created']} task(s) criada(s) no projeto '{dest_project_name}' (#{dest_project_id}), "
+            f"{totals['copied_frames']} imagens copiadas, {totals['copied_shapes']} anotações recortadas/preservadas, "
+            f"{totals['dropped_outside_shapes']} anotações descartadas fora da área de recorte."
+        )
+
+        return {
+            "source_project_id": req.source_project_id,
+            "destination_project_id": dest_project_id,
+            "destination_project_name": dest_project_name,
+            "created_tasks": created_tasks,
+            **totals,
+        }
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)

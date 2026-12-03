@@ -1,3 +1,4 @@
+{% from "common/templates/_task_labels_badges.html" import render_task_class_badges %}
 <!-- ETAPA 3: Marcar as Tarefas de Destino -->
 <div class="card-neutral mb-4 p-3" id="step-3-card">
     <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
@@ -32,14 +33,26 @@
                     <th style="width: 90px;">ID</th>
                     <th>Nome da Tarefa</th>
                     <th style="width: 190px;">Estágio / Status no CVAT</th>
-                    <th style="width: 120px; text-align: right;">Qtd. Imagens</th>
+                    <th style="width: 110px; text-align: right;">Qtd. Imagens</th>
+                    <th>Labels por Classe / Sem Classe</th>
                 </tr>
             </thead>
             <tbody>
                 {% for task in tasks %}
                 <tr class="task-row" style="cursor: pointer;" onclick="toggleDestTaskRow(event, {{ task.id }})">
                     <td class="text-center" onclick="event.stopPropagation()">
-                        <input type="checkbox" name="dest_task_ids" value="{{ task.id }}" id="dest-task-cb-{{ task.id }}" data-stage="{{ task.stage }}" data-status="{{ task.status }}" data-completed="{{ 'true' if task.completed else 'false' }}" class="form-check-input dest-task-checkbox" onchange="updateDestTaskCount()">
+                        <input type="checkbox"
+                               name="dest_task_ids"
+                               value="{{ task.id }}"
+                               id="dest-task-cb-{{ task.id }}"
+                               data-stage="{{ task.stage }}"
+                               data-status="{{ task.status }}"
+                               data-completed="{{ 'true' if task.completed else 'false' }}"
+                               data-images="{{ task.images_count | default(0) }}"
+                               data-empty-images="{{ task.empty_images_count | default(0) }}"
+                               data-class-counts='{{ (task.class_counts or {}) | tojson }}'
+                               class="form-check-input dest-task-checkbox"
+                               onchange="updateDestTaskCount()">
                     </td>
                     <td><code class="text-secondary font-monospace">#{{ task.id }}</code></td>
                     <td class="fw-medium text-dark">{{ task.name }}</td>
@@ -70,10 +83,17 @@
                         </span>
                         {% endif %}
                     </td>
+                    <td>
+                        {{ render_task_class_badges(task) }}
+                    </td>
                 </tr>
                 {% endfor %}
             </tbody>
         </table>
+    </div>
+
+    <div class="mb-3 p-2 bg-light rounded border d-flex flex-wrap align-items-center gap-1" id="pred-selected-class-summary">
+        <span class="text-muted small">Marque tarefas para ver a soma de labels por classe e imagens sem classe.</span>
     </div>
 
     <div class="d-flex justify-content-between align-items-center pt-2 flex-wrap gap-2">
@@ -138,6 +158,9 @@
         if (master) {
             master.checked = all.length > 0 && count === all.length;
             master.indeterminate = count > 0 && count < all.length;
+        }
+        if (typeof renderSelectedTaskClassSummary === 'function') {
+            renderSelectedTaskClassSummary('.dest-task-checkbox', 'pred-selected-class-summary');
         }
     }
 

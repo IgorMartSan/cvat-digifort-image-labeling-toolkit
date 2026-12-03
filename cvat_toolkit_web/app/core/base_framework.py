@@ -29,6 +29,7 @@ class BaseTrainer(ABC):
         output_dir: Path,
         seed: int = 42,
         include_empty: bool = False,
+        crop_cfg: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Formata e salva o dataset no disco de acordo com o padrão do framework."""
         pass
@@ -47,6 +48,7 @@ class BaseTrainer(ABC):
         weights: Optional[str] = None,
         model_name: Optional[str] = None,
         log_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        rect: bool = False,
     ) -> Path:
         """Executa o treinamento do modelo e retorna o caminho do melhor checkpoint."""
         pass

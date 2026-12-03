@@ -702,6 +702,606 @@ class TestCvatToolkitWebApp(unittest.TestCase):
                 self.assertIn("yolo11n", res.text)
                 self.assertIn("yolo11m", res.text)
 
+    def test_training_treatment_step_ui_and_camera_sources(self):
+        """Valida a presença da Etapa Tratamento (igual Aquisição) e câmeras na aba Treinamento."""
+        res_page = self.client.get("/training")
+        self.assertEqual(res_page.status_code, 200)
+        self.assertIn("Tratamento", res_page.text)
+
+        mock_cameras = [
+            {
+                "id": "profile:cam1",
+                "label": "⭐ Perfil PMPC15 (PMPC15)",
+                "url": "http://10.247.72.5:8601/Interface/Cameras/GetJPEGStream?Camera=PMPC15",
+                "camera_name": "PMPC15",
+                "project_id": 1,
+                "is_same_project": True,
+                "crop_enabled": True,
+                "crop_x": 640,
+                "crop_y": 140,
+                "crop_width": 600,
+                "crop_height": 900,
+            }
+        ]
+        with patch("app.modules.training.router.analyze_dataset_service", return_value={
+            "total_images": 20,
+            "annotated_images": 10,
+            "empty_images": 10,
+            "rectangles": 5,
+            "polygons": 5,
+            "labels": {"Branco": 10},
+            "incompatible": {},
+            "detection_compatible_frames": 10,
+            "segmentation_compatible_frames": 5,
+        }):
+            with patch("app.modules.training.router.list_available_models", return_value=[]):
+                with patch("app.modules.training.router.list_project_camera_sources_service", return_value=mock_cameras):
+                    res = self.client.post("/training/analyze", data={"project_id": 1, "task_ids": [10]})
+                    self.assertEqual(res.status_code, 200)
+                    self.assertIn("Tratamento da Imagem", res.text)
+                    self.assertIn("cropPositionModal", res.text)
+                    self.assertIn("PMPC15", res.text)
+                    self.assertIn("Visualizar Resultado", res.text)
+                    self.assertIn("summary-treatment", res.text)
+
+    def test_training_crop_clipping_and_preview_generation(self):
+        """Valida recorte em dataset temporário preservando originais, clipping de polígonos/boxes e preview."""
+        import io
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from app.frameworks.yolo.annotations import clip_polygon_to_rect, clip_rectangle_to_rect
+        from app.frameworks.yolo.dataset import build_yolo_dataset, render_crop_preview_image
+
+        # Polígono parcialmente dentro e caixa fora
+        clipped_poly = clip_polygon_to_rect([600, 200, 800, 200, 800, 400, 600, 400], 640, 140, 1280, 780)
+        self.assertIsNotNone(clipped_poly)
+        self.assertAlmostEqual(min(clipped_poly[0::2]), 0.0, places=3)
+        self.assertIsNone(clip_rectangle_to_rect([10, 10, 100, 100], 640, 140, 1280, 780))
+
+        img = Image.new("RGB", (1920, 1080), color=(40, 80, 120))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        raw_bytes = buf.getvalue()
+
+        items = [
+            {
+                "task_id": 1,
+                "frame": i,
+                "objects": [
+                    {"type": "polygon", "label_id": 1, "points": [700, 200, 900, 200, 900, 500, 700, 500]},
+                    {"type": "polygon", "label_id": 1, "points": [10, 10, 80, 10, 80, 80, 10, 80]},
+                ],
+                "image_bytes": raw_bytes,
+            }
+            for i in range(4)
+        ]
+
+        crop_cfg = {"crop_enabled": True, "crop_x": 640, "crop_y": 140, "crop_width": 640, "crop_height": 640}
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "ds"
+            yaml_path, summary = build_yolo_dataset(
+                items=items,
+                mode="segmentation",
+                label_names={1: "Branco"},
+                output_dir=out_dir,
+                crop_cfg=crop_cfg,
+            )
+            self.assertTrue(yaml_path.exists())
+            self.assertEqual(summary["annotations_before"], 8)
+            self.assertEqual(summary["annotations_kept"], 4)
+            self.assertEqual(summary["treatment"]["crop_width"], 640)
+
+            saved_img = next((out_dir / "images").rglob("*.jpg"))
+            with Image.open(saved_img) as cropped_im:
+                self.assertEqual(cropped_im.size, (640, 640))
+
+            preview_bytes = render_crop_preview_image(raw_bytes, crop_cfg)
+            self.assertTrue(preview_bytes.startswith(b"\xff\xd8"))
+
+    def test_training_sample_frame_camera_snapshot_and_start_payload(self):
+        """Valida endpoints /training/sample-frame, /training/camera-snapshot e StartTrainRequest com recorte."""
+        with patch(
+            "app.modules.training.router.get_training_sample_frame_service",
+            return_value={
+                "success": True,
+                "image_base64": "data:image/jpeg;base64,/9j/4AAQ",
+                "width": 1920,
+                "height": 1080,
+                "task_id": 10,
+                "task_name": "PMPC15",
+                "frame_index": 0,
+                "actual_frame": 0,
+                "total_frames": 50,
+            },
+        ):
+            r_sample = self.client.get("/training/sample-frame?project_id=1&task_ids=10&frame_index=0")
+            self.assertEqual(r_sample.status_code, 200)
+            self.assertTrue(r_sample.json()["success"])
+            self.assertEqual(r_sample.json()["width"], 1920)
+
+        with patch(
+            "app.modules.training.router.test_camera_snapshot_service",
+            return_value={"success": True, "image_base64": "data:image/jpeg;base64,/9j/4AAQ"},
+        ):
+            r_cam = self.client.post(
+                "/training/camera-snapshot",
+                json={"direct_url": "rtsp://example/PMPC15", "camera_name": "PMPC15", "use_rtsp": True},
+            )
+            self.assertEqual(r_cam.status_code, 200)
+            self.assertTrue(r_cam.json()["success"])
+
+        fake_job = MagicMock()
+        fake_job.id = "job-123"
+        fake_job.title = "Treinamento YOLO"
+        with patch("app.modules.training.router.start_training_job", return_value=fake_job) as mock_start:
+            r_start = self.client.post(
+                "/training/start",
+                json={
+                    "project_id": 1,
+                    "task_ids": [10],
+                    "mode": "segmentation",
+                    "model_name": "yolo26n",
+                    "framework": "yolo26",
+                    "epochs": 10,
+                    "batch": 8,
+                    "image_size": 640,
+                    "crop_enabled": True,
+                    "crop_x": 640,
+                    "crop_y": 140,
+                    "crop_width": 640,
+                    "crop_height": 640,
+                    "treatment_reference_source": "camera:PMPC15",
+                },
+            )
+            self.assertEqual(r_start.status_code, 200)
+            called_req = mock_start.call_args[0][0]
+            self.assertTrue(called_req.crop_enabled)
+            self.assertEqual(called_req.crop_x, 640)
+            self.assertEqual(called_req.crop_width, 640)
+
+    def test_native_resolution_option_ui_dataset_and_training_execution(self):
+        """Valida a opção Tamanho Normal da Imagem na UI, no payload e no cálculo de imgsz + rect=True."""
+        import io
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from app.frameworks.yolo.dataset import build_yolo_dataset
+        from app.modules.training.service import execute_training_job_sync
+
+        with patch("app.modules.training.router.analyze_dataset_service", return_value={
+            "total_images": 10,
+            "annotated_images": 5,
+            "empty_images": 5,
+            "rectangles": 5,
+            "polygons": 0,
+            "labels": {"obj": 5},
+            "incompatible": {},
+            "detection_compatible_frames": 5,
+            "segmentation_compatible_frames": 0,
+        }):
+            with patch("app.modules.training.router.list_available_models", return_value=[]):
+                with patch("app.modules.training.router.list_project_camera_sources_service", return_value=[]):
+                    res = self.client.post("/training/analyze", data={"project_id": 1, "task_ids": [10]})
+                    self.assertEqual(res.status_code, 200)
+                    self.assertIn("Tamanho Normal da Imagem", res.text)
+                    self.assertIn("resolution_mode", res.text)
+
+        # Verifica image_size_px e max_side no dataset 1920x1080
+        img = Image.new("RGB", (1920, 1080), color=(20, 40, 60))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        raw_bytes = buf.getvalue()
+        items = [
+            {
+                "task_id": 1,
+                "frame": i,
+                "objects": [{"type": "rectangle", "label_id": 1, "points": [100, 100, 300, 300]}],
+                "image_bytes": raw_bytes,
+            }
+            for i in range(4)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            _, summary = build_yolo_dataset(items, "detection", {1: "obj"}, Path(tmp) / "ds")
+            self.assertEqual(summary["image_size_px"], [1920, 1080])
+            self.assertEqual(summary["max_side"], 1920)
+
+        # Verifica que execute_training_job_sync passa imgsz=1920 e rect=True quando use_native_resolution=True
+        fake_job = MagicMock()
+        fake_job.id = "job-native"
+        fake_job.metrics = {}
+        fake_job.payload = {
+            "project_id": 1,
+            "task_ids": [10],
+            "mode": "detection",
+            "model_name": "yolo26n",
+            "framework": "yolo11",
+            "epochs": 1,
+            "batch": 4,
+            "image_size": 640,
+            "use_native_resolution": True,
+        }
+        fake_queue = MagicMock()
+        fake_queue.is_cancel_requested.return_value = False
+
+        fake_trainer = MagicMock()
+        fake_trainer.prepare_dataset.return_value = {
+            "yaml_path": Path("/tmp/fake.yaml"),
+            "counts": {"selected": 4, "image_size_px": [1920, 1080], "max_side": 1920},
+        }
+        fake_trainer.train.return_value = Path("/tmp/best.pt")
+
+        fake_client = MagicMock()
+        fake_proj = MagicMock()
+        fake_proj.id = 1
+        fake_proj.name = "Proj"
+        fake_task = MagicMock()
+        fake_task.id = 10
+        fake_task.name = "Task10"
+        fake_proj.get_tasks.return_value = [fake_task]
+        fake_client.__enter__ = MagicMock(return_value=fake_client)
+        fake_client.__exit__ = MagicMock(return_value=False)
+        fake_client.projects.retrieve.return_value = fake_proj
+
+        with tempfile.TemporaryDirectory() as tmp_train_dir:
+            tmp_p = Path(tmp_train_dir)
+            with patch("app.modules.training.service.MODELS_DIR", tmp_p / "models"):
+                with patch("app.modules.training.service.DATA_DIR", tmp_p / "data"):
+                    with patch("app.modules.training.service.get_cvat_client", return_value=fake_client):
+                        with patch("app.modules.training.service.get_project_labels", return_value={1: "obj"}):
+                            with patch("app.modules.training.service.collect_task_items", return_value=items):
+                                with patch.dict("app.modules.training.service.TRAINERS", {"yolo11": fake_trainer}):
+                                    execute_training_job_sync(fake_job, fake_queue)
+
+        call_kwargs = fake_trainer.train.call_args.kwargs
+        self.assertEqual(call_kwargs["image_size"], 1920)
+        self.assertTrue(call_kwargs["rect"])
+        self.assertTrue(call_kwargs["metadata"]["use_native_resolution"])
+        self.assertEqual(call_kwargs["metadata"]["native_image_size"], [1920, 1080])
+
+    def test_dataset_clone_endpoints_render_and_enqueue(self):
+        fake_projects = [{"id": 10, "name": "Origem Seg"}, {"id": 20, "name": "Destino Existente"}]
+        fake_tasks = [{"id": 101, "name": "cam01_dia", "status": "completed", "size": 5, "subset": "Train"}]
+        fake_analysis = {
+            "total_frames": 5,
+            "total_shapes": 8,
+            "classes": [{"name": "carro", "count": 5}, {"name": "pessoa", "count": 3}],
+            "sample_task_id": 101,
+        }
+        fake_cams = [
+            {
+                "id": "profile:cam_1",
+                "label": "⭐ Entrada Norte (CAM_01)",
+                "url": "rtsp://10.0.0.1/stream1",
+                "camera_name": "CAM_01",
+                "crop_enabled": False,
+            }
+        ]
+
+        with patch("app.modules.dataset_tools.router.list_projects", return_value=fake_projects):
+            resp = self.client.get("/dataset-tools/clone")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("Clonar Dataset com Tratamento", resp.text)
+        self.assertIn("Origem Seg", resp.text)
+
+        with patch("app.modules.dataset_tools.router.get_project_tasks_summary", return_value=fake_tasks):
+            resp_tasks = self.client.get("/dataset-tools/tasks?project_id=10")
+        self.assertEqual(resp_tasks.status_code, 200)
+        self.assertIn("cam01_dia", resp_tasks.text)
+
+        with (
+            patch("app.modules.dataset_tools.router.analyze_dataset_service", return_value=fake_analysis),
+            patch("app.modules.dataset_tools.router.list_project_camera_sources_service", return_value=fake_cams),
+            patch("app.modules.dataset_tools.router.list_projects", return_value=fake_projects),
+            patch("app.modules.dataset_tools.router.list_organizations", return_value=[{"id": 1, "slug": "eng", "name": "Eng"}]),
+        ):
+            resp_analyze = self.client.post("/dataset-tools/analyze", json={"project_id": 10, "task_ids": [101]})
+        self.assertEqual(resp_analyze.status_code, 200)
+        self.assertIn("cloneCropModal", resp_analyze.text)
+        self.assertIn("clone-ref-cvat-task-select", resp_analyze.text)
+        self.assertIn("clone-ref-camera-select", resp_analyze.text)
+        self.assertIn("Entrada Norte (CAM_01)", resp_analyze.text)
+        self.assertIn("/training/sample-frame", resp_analyze.text)
+        self.assertIn("/training/camera-snapshot", resp_analyze.text)
+
+        fake_job = MagicMock(id="job_clone_123")
+        with patch("app.modules.dataset_tools.service.job_queue.enqueue", return_value=fake_job) as mock_enqueue:
+            resp_start = self.client.post(
+                "/dataset-tools/start",
+                json={
+                    "source_project_id": 10,
+                    "task_ids": [101],
+                    "destination_mode": "new",
+                    "destination_project_name": "Origem Seg 640x640",
+                    "destination_organization": "eng",
+                    "treatment": {
+                        "crop_enabled": True,
+                        "crop_x": 100,
+                        "crop_y": 50,
+                        "crop_width": 640,
+                        "crop_height": 640,
+                    },
+                },
+            )
+        self.assertEqual(resp_start.status_code, 200)
+        data = resp_start.json()
+        self.assertEqual(data["job_id"], "job_clone_123")
+        self.assertEqual(data["redirect_url"], "/jobs?job_id=job_clone_123")
+        self.assertEqual(mock_enqueue.call_args.kwargs["job_type"], "dataset_clone")
+
+    def test_execute_clone_project_job_clips_shapes_and_remaps_frames_and_labels(self):
+        import io
+        from PIL import Image
+        from types import SimpleNamespace
+        from app.core.job_queue import Job
+        from app.modules.dataset_tools.service import execute_clone_project_job_sync
+
+        img_buf = io.BytesIO()
+        Image.new("RGB", (1280, 720), color=(30, 60, 90)).save(img_buf, format="JPEG")
+        raw_frame_bytes = img_buf.getvalue()
+
+        # Frame 0: polygon crossing left crop edge (x=50..200) + rectangle inside crop + outside polygon
+        # Frame 1: only shape outside crop (dropped when include_empty_frames=False)
+        # Frame 2: rectangle inside crop -> must map to destination frame=1
+        src_shapes = [
+            SimpleNamespace(
+                type="polygon",
+                frame=0,
+                label_id=1,
+                occluded=False,
+                outside=False,
+                z_order=0,
+                points=[50.0, 100.0, 200.0, 100.0, 200.0, 200.0, 50.0, 200.0],
+            ),
+            SimpleNamespace(
+                type="rectangle",
+                frame=0,
+                label_id=2,
+                occluded=False,
+                outside=False,
+                z_order=1,
+                points=[200.0, 150.0, 300.0, 250.0],
+            ),
+            SimpleNamespace(
+                type="polygon",
+                frame=0,
+                label_id=1,
+                occluded=False,
+                outside=False,
+                z_order=0,
+                points=[900.0, 100.0, 1050.0, 100.0, 1050.0, 200.0, 900.0, 200.0],
+            ),
+            SimpleNamespace(
+                type="rectangle",
+                frame=1,
+                label_id=1,
+                occluded=False,
+                outside=False,
+                z_order=0,
+                points=[900.0, 100.0, 1000.0, 200.0],
+            ),
+            SimpleNamespace(
+                type="rectangle",
+                frame=2,
+                label_id=1,
+                occluded=False,
+                outside=False,
+                z_order=0,
+                points=[150.0, 100.0, 250.0, 200.0],
+            ),
+        ]
+
+        src_task = MagicMock()
+        src_task.id = 101
+        src_task.name = "cam_01"
+        src_task.get_meta.return_value = SimpleNamespace(frames=[0, 1, 2], size=3)
+        src_task.get_annotations.return_value = SimpleNamespace(shapes=src_shapes)
+
+        src_project = MagicMock()
+        src_project.get_labels.return_value = [
+            SimpleNamespace(id=1, name="carro", color="#ff0000", type="any"),
+            SimpleNamespace(id=2, name="pessoa", color="#00ff00", type="any"),
+        ]
+
+        dest_project = MagicMock()
+        dest_project.id = 500
+        dest_project.name = "Projeto Clonado"
+        dest_project.get_labels.return_value = [
+            SimpleNamespace(id=101, name="carro", color="#ff0000", type="any"),
+            SimpleNamespace(id=102, name="pessoa", color="#00ff00", type="any"),
+        ]
+
+        uploaded_sizes = []
+        uploaded_annotations = []
+
+        dest_task = MagicMock()
+        dest_task.id = 601
+
+        def fake_upload_data(resources, resource_type, params):
+            for p in resources:
+                with Image.open(p) as im:
+                    uploaded_sizes.append(im.size)
+
+        def fake_update_annotations(req_data, action):
+            uploaded_annotations.extend(req_data.shapes)
+
+        dest_task.upload_data.side_effect = fake_upload_data
+        dest_task.update_annotations.side_effect = fake_update_annotations
+
+        fake_client = MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = None
+        fake_client.projects.retrieve.return_value = src_project
+        fake_client.projects.create.return_value = dest_project
+        fake_client.tasks.retrieve.return_value = src_task
+        fake_client.tasks.create.return_value = dest_task
+
+        fake_job = Job(
+            id="clone_job_1",
+            job_type="dataset_clone",
+            title="Clonar",
+            status="running",
+            created_at="2026-12-02T00:00:00Z",
+            payload={
+                "source_project_id": 10,
+                "task_ids": [101],
+                "destination_mode": "new",
+                "destination_project_name": "Projeto Clonado",
+                "destination_organization": "eng",
+                "task_name_prefix": "crop_",
+                "include_empty_frames": False,
+                "min_area_ratio": 0.15,
+                "treatment": {
+                    "crop_enabled": True,
+                    "crop_x": 100,
+                    "crop_y": 50,
+                    "crop_width": 640,
+                    "crop_height": 640,
+                },
+            },
+        )
+        fake_queue = MagicMock()
+        fake_queue.is_cancel_requested.return_value = False
+
+        with (
+            patch("app.modules.dataset_tools.service.get_cvat_client", return_value=fake_client),
+            patch("app.modules.dataset_tools.service.list_organizations", return_value=[{"id": 1, "slug": "eng", "name": "Eng"}]),
+            patch("app.modules.dataset_tools.service.get_cached_frame_bytes", return_value=raw_frame_bytes),
+        ):
+            summary = execute_clone_project_job_sync(fake_job, fake_queue)
+
+        self.assertEqual(summary["destination_project_id"], 500)
+        self.assertEqual(summary["tasks_created"], 1)
+        self.assertEqual(summary["copied_frames"], 2)
+        self.assertEqual(summary["skipped_empty_frames"], 1)
+        self.assertEqual(summary["copied_shapes"], 3)
+        self.assertEqual(summary["dropped_outside_shapes"], 2)
+
+        self.assertEqual(uploaded_sizes, [(640, 640), (640, 640)])
+        self.assertEqual(len(uploaded_annotations), 3)
+
+        # Frame 0 polygon clipped to x>=100 and translated by (-100, -50) -> x in [0, 100], y in [50, 150]
+        poly_shape = uploaded_annotations[0]
+        self.assertEqual(poly_shape.frame, 0)
+        self.assertEqual(poly_shape.label_id, 101)
+        poly_xs = poly_shape.points[0::2]
+        poly_ys = poly_shape.points[1::2]
+        self.assertGreaterEqual(min(poly_xs), 0.0)
+        self.assertLessEqual(max(poly_xs), 100.0)
+        self.assertAlmostEqual(min(poly_ys), 50.0)
+        self.assertAlmostEqual(max(poly_ys), 150.0)
+
+        # Frame 0 rectangle [200,150,300,250] - (100,50) = [100, 100, 200, 200]
+        rect0 = uploaded_annotations[1]
+        self.assertEqual(rect0.frame, 0)
+        self.assertEqual(rect0.label_id, 102)
+        self.assertEqual(rect0.points, [100.0, 100.0, 200.0, 200.0])
+
+        # Frame 2 became Frame 1 because Frame 1 had 0 shapes inside crop!
+        rect2 = uploaded_annotations[2]
+        self.assertEqual(rect2.frame, 1)
+        self.assertEqual(rect2.label_id, 101)
+        self.assertEqual(rect2.points, [50.0, 50.0, 150.0, 150.0])
+
+    def test_tasks_summary_counts_classes_and_empty_images_across_modules(self):
+        from types import SimpleNamespace
+        from app.core.cvat import get_project_tasks_summary
+
+        fake_task = MagicMock()
+        fake_task.id = 77
+        fake_task.name = "cam_patio"
+        fake_task.status = "annotation"
+        fake_task.get_jobs.return_value = [SimpleNamespace(stage="annotation", state="in progress")]
+        fake_task.get_meta.return_value = SimpleNamespace(size=6, deleted_frames=[5])  # 5 active frames: 0,1,2,3,4
+        fake_task.get_annotations.return_value = SimpleNamespace(
+            shapes=[
+                SimpleNamespace(frame=0, label_id=1),
+                SimpleNamespace(frame=0, label_id=2),
+                SimpleNamespace(frame=2, label_id=1),
+                SimpleNamespace(frame=5, label_id=1),  # deleted frame -> ignored
+            ]
+        )
+
+        fake_project = MagicMock()
+        fake_project.get_labels.return_value = [
+            SimpleNamespace(id=1, name="carro"),
+            SimpleNamespace(id=2, name="pessoa"),
+        ]
+        fake_project.get_tasks.return_value = [fake_task]
+
+        fake_client = MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = None
+        fake_client.projects.retrieve.return_value = fake_project
+
+        with patch("app.core.cvat.get_cvat_client", return_value=fake_client):
+            summary = get_project_tasks_summary(10)
+
+        self.assertEqual(len(summary), 1)
+        item = summary[0]
+        self.assertEqual(item["images_count"], 5)
+        self.assertEqual(item["class_counts"], {"carro": 2, "pessoa": 1})
+        self.assertEqual(item["total_labels"], 3)
+        self.assertEqual(item["annotated_images_count"], 2)
+        self.assertEqual(item["empty_images_count"], 3)
+
+        # Render check across Clonar Dataset, Auto-Anotação e Treinamento
+        with patch("app.modules.dataset_tools.router.get_project_tasks_summary", return_value=summary):
+            r_clone = self.client.get("/dataset-tools/tasks?project_id=10")
+        self.assertEqual(r_clone.status_code, 200)
+        self.assertIn("Sem classe:", r_clone.text)
+        self.assertIn("carro:", r_clone.text)
+        self.assertIn("clone-selected-class-summary", r_clone.text)
+
+        with patch("app.modules.prediction.router.get_project_tasks_summary", return_value=summary):
+            r_pred = self.client.get("/prediction/tasks?project_id=10")
+        self.assertEqual(r_pred.status_code, 200)
+        self.assertIn("Sem classe:", r_pred.text)
+        self.assertIn("carro:", r_pred.text)
+        self.assertIn("pred-selected-class-summary", r_pred.text)
+
+        with patch("app.modules.training.router.get_project_tasks_summary", return_value=summary):
+            r_train = self.client.get("/training/tasks?project_id=10")
+        self.assertEqual(r_train.status_code, 200)
+        self.assertIn("Sem classe:", r_train.text)
+        self.assertIn("carro:", r_train.text)
+        self.assertIn("train-selected-class-summary", r_train.text)
+
+        # Real analyze_dataset_service shape on both /dataset-tools/analyze and /training/analyze
+        real_analysis = {
+            "total_images": 10,
+            "annotated_images": 7,
+            "empty_images": 3,
+            "rectangles": 5,
+            "polygons": 4,
+            "labels": {"carro": 6, "pessoa": 3},
+            "incompatible": {},
+            "detection_compatible_frames": 7,
+            "segmentation_compatible_frames": 4,
+        }
+        with (
+            patch("app.modules.dataset_tools.router.analyze_dataset_service", return_value=real_analysis),
+            patch("app.modules.dataset_tools.router.list_project_camera_sources_service", return_value=[]),
+            patch("app.modules.dataset_tools.router.list_projects", return_value=[{"id": 10, "name": "Proj"}]),
+            patch("app.modules.dataset_tools.router.list_organizations", return_value=[]),
+        ):
+            r_clone_cfg = self.client.post("/dataset-tools/analyze", json={"project_id": 10, "task_ids": [77]})
+        self.assertEqual(r_clone_cfg.status_code, 200)
+        self.assertIn("window.CLONE_TOTAL_FRAMES = 10;", r_clone_cfg.text)
+        self.assertIn("window.CLONE_EMPTY_FRAMES = 3;", r_clone_cfg.text)
+        self.assertIn("window.CLONE_TOTAL_SHAPES = 9;", r_clone_cfg.text)
+
+        with (
+            patch("app.modules.training.router.analyze_dataset_service", return_value=real_analysis),
+            patch("app.modules.training.router.list_project_camera_sources_service", return_value=[]),
+            patch("app.modules.training.router.list_trained_models_service", return_value=[]),
+        ):
+            r_train_cfg = self.client.post("/training/analyze", data={"project_id": "10", "task_ids": ["77"]})
+        self.assertEqual(r_train_cfg.status_code, 200)
+        self.assertIn("summary-dataset-breakdown", r_train_cfg.text)
+        self.assertIn("Sem classe / vazias:", r_train_cfg.text)
+        self.assertIn("carro:", r_train_cfg.text)
+
 
 if __name__ == "__main__":
     unittest.main()

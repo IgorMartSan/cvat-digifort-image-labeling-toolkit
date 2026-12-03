@@ -14,6 +14,7 @@ from app.modules.training.router import router as training_router
 from app.modules.prediction.router import router as prediction_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.acquisition.router import router as acquisition_router
+from app.modules.dataset_tools.router import router as dataset_tools_router
 
 
 @asynccontextmanager
@@ -47,6 +48,7 @@ app.include_router(training_router)
 app.include_router(prediction_router)
 app.include_router(jobs_router)
 app.include_router(acquisition_router)
+app.include_router(dataset_tools_router)
 
 
 @app.get("/")

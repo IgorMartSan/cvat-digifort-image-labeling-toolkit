@@ -86,6 +86,21 @@ class Job:
             model = self.payload.get("model_path", "-")
             conf = self.payload.get("conf_thresh", "0.25")
             return f"Auto-Anotação no Projeto #{proj} • Modelo: {model} • Tarefas CVAT: [{tasks_str}] • Confiança: {conf}"
+        elif self.job_type == "dataset_clone":
+            src_proj = self.payload.get("source_project_id", "-")
+            tasks = self.payload.get("task_ids", [])
+            tasks_str = ", ".join(map(str, tasks)) if tasks else "Nenhuma"
+            dest_label = (
+                self.payload.get("destination_project_name")
+                or f"Projeto #{self.payload.get('destination_project_id', '-')}"
+            )
+            crop_on = self.payload.get("crop_enabled")
+            crop_str = (
+                f"Recorte {self.payload.get('crop_width')}×{self.payload.get('crop_height')}px (X={self.payload.get('crop_x', 0)}, Y={self.payload.get('crop_y', 0)})"
+                if crop_on
+                else "Sem recorte"
+            )
+            return f"Clonar Projeto #{src_proj} ➔ {dest_label} • Tarefas: [{tasks_str}] • {crop_str}"
         return self.title or f"Tarefa {self.id}"
 
     @staticmethod
@@ -401,6 +416,9 @@ class JobQueueManager:
                 elif job_to_run.job_type == "prediction":
                     from app.modules.prediction.service import execute_prediction_job_sync
                     execute_prediction_job_sync(job_to_run, self)
+                elif job_to_run.job_type == "dataset_clone":
+                    from app.modules.dataset_tools.service import execute_clone_project_job_sync
+                    execute_clone_project_job_sync(job_to_run, self)
                 else:
                     raise ValueError(f"Tipo de job desconhecido: {job_to_run.job_type}")
 

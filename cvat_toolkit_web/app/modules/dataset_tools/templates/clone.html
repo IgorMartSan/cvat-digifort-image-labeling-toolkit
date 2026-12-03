@@ -1,0 +1,217 @@
+{% extends "common/templates/base.html" %}
+{% from "common/templates/_stepper.html" import render_stepper %}
+
+{% block title %}Clonar Dataset com Tratamento - CVAT AI Toolkit{% endblock %}
+
+{% block content %}
+<div class="row">
+    <div class="col-12">
+        <div class="mb-3">
+            <h4 class="fw-bold mb-1">Clonar Dataset com Tratamento</h4>
+            <p class="text-muted small mb-0">
+                Copie imagens e anotações (bounding boxes e polígonos de segmentação) para outro projeto aplicando recorte sem perder ou desalinhar as labels.
+            </p>
+        </div>
+
+        {% if cvat_error %}
+        <div class="alert alert-danger py-2 small mb-3">
+            Erro ao conectar no CVAT: {{ cvat_error }}
+        </div>
+        {% endif %}
+
+        {{ render_stepper([
+            {"label": "Projeto Origem", "icon": "📁"},
+            {"label": "Marcar Tarefas", "icon": "📋"},
+            {"label": "Tratamento", "icon": "✂️"},
+            {"label": "Projeto Destino", "icon": "🎯"},
+            {"label": "Clonar Dataset", "icon": "🚀"}
+        ], active_step=1, on_step_click="onCloneStepperClick") }}
+
+        <!-- ETAPA 1: Selecionar Projeto Origem -->
+        <div class="card-neutral mb-4 p-3" id="clone-step-1-card">
+            <div class="d-flex align-items-center mb-2">
+                <span class="step-header-tag">1</span>
+                <span class="fw-bold">Selecionar o Projeto CVAT de Origem</span>
+            </div>
+            <p class="text-muted small mb-3">
+                O projeto origem <strong>nunca será alterado</strong>. Suas imagens originais e anotações serão lidas apenas para gerar as cópias tratadas no destino.
+            </p>
+            <div class="row align-items-center">
+                <div class="col-md-3">
+                    <label class="form-label small fw-bold mb-0">Projeto CVAT de Origem:</label>
+                </div>
+                <div class="col-md-6">
+                    <select class="form-select"
+                            name="project_id"
+                            id="clone-source-project-select"
+                            hx-get="/dataset-tools/tasks"
+                            hx-target="#clone-tasks-container"
+                            hx-indicator="#global-spinner">
+                        <option value="" disabled selected>Selecione um projeto origem...</option>
+                        {% for p in projects %}
+                        <option value="{{ p.id }}">{{ p.name }} (ID: {{ p.id }})</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+
+            <div class="d-flex justify-content-end align-items-center pt-3 border-top mt-3" id="clone-step-1-advance" style="display: none;">
+                <button type="button" class="btn btn-primary-dark d-flex align-items-center gap-2" onclick="showCloneStep(2)">
+                    <span>Próximo</span>
+                    <span>➔</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- ETAPA 2: Tarefas -->
+        <div id="clone-tasks-container"></div>
+
+        <!-- ETAPAS 3, 4 e 5 -->
+        <div id="clone-config-container"></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    let currentCloneStep = 1;
+    let cloneSourceProjectId = '';
+
+    let savedCloneConfig = {
+        crop_enabled: true,
+        crop_width: '640',
+        crop_height: '640',
+        crop_x: '0',
+        crop_y: '0',
+        crop_confirmed: false,
+        destination_mode: 'new',
+        destination_project_id: '',
+        destination_project_name: '',
+        destination_organization: '',
+        task_name_prefix: '',
+        include_empty_frames: false,
+        min_area_ratio: '15'
+    };
+
+    function showCloneStep(stepNum) {
+        const s1 = document.getElementById('clone-step-1-card');
+        const s2 = document.getElementById('clone-step-2-card');
+        const s3 = document.getElementById('clone-step-3-card');
+        const s4 = document.getElementById('clone-step-4-card');
+        const s5 = document.getElementById('clone-step-5-card');
+
+        if (s1) s1.style.display = (stepNum === 1) ? 'block' : 'none';
+        if (s2) s2.style.display = (stepNum === 2) ? 'block' : 'none';
+        if (s3) s3.style.display = (stepNum === 3) ? 'block' : 'none';
+        if (s4) s4.style.display = (stepNum === 4) ? 'block' : 'none';
+        if (s5) s5.style.display = (stepNum === 5) ? 'block' : 'none';
+
+        if (stepNum === 1 && s2) {
+            const adv = document.getElementById('clone-step-1-advance');
+            if (adv) adv.style.display = 'flex';
+        }
+        if (stepNum === 5 && typeof refreshCloneSummary === 'function') {
+            refreshCloneSummary();
+        }
+
+        currentCloneStep = stepNum;
+        if (typeof updateStepperUI === 'function') {
+            updateStepperUI(stepNum);
+        }
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function onCloneStepperClick(targetStep) {
+        const s2 = document.getElementById('clone-step-2-card');
+        const s3 = document.getElementById('clone-step-3-card');
+        if (targetStep === 2 && !s2) return;
+        if (targetStep >= 3 && !s3) return;
+        if (currentCloneStep === 3 && targetStep > 3 && typeof validateCloneStep3AndAdvance === 'function') {
+            if (!validateCloneStep3AndAdvance(targetStep)) return;
+        }
+        if (currentCloneStep === 4 && targetStep === 5 && typeof validateCloneStep4AndAdvance === 'function') {
+            if (!validateCloneStep4AndAdvance()) return;
+        }
+        showCloneStep(targetStep);
+    }
+
+    document.body.addEventListener('htmx:afterSwap', function(evt) {
+        if (evt.detail.target && evt.detail.target.id === 'clone-tasks-container') {
+            const selectEl = document.getElementById('clone-source-project-select');
+            if (selectEl && selectEl.value !== cloneSourceProjectId) {
+                cloneSourceProjectId = selectEl.value;
+                const cfgContainer = document.getElementById('clone-config-container');
+                if (cfgContainer) cfgContainer.innerHTML = '';
+            }
+            showCloneStep(2);
+        }
+    });
+
+    function toggleAllCloneTasks(masterCheckbox) {
+        const checkboxes = document.querySelectorAll('.clone-task-checkbox');
+        checkboxes.forEach(cb => cb.checked = masterCheckbox.checked);
+        updateCloneSelectedCount();
+    }
+
+    function updateCloneSelectedCount() {
+        const checkboxes = document.querySelectorAll('.clone-task-checkbox');
+        const checked = document.querySelectorAll('.clone-task-checkbox:checked');
+        const countEl = document.getElementById('clone-selected-tasks-count');
+        const btnEl = document.getElementById('btn-analyze-clone-tasks');
+        if (countEl) countEl.textContent = checked.length;
+        if (btnEl) btnEl.disabled = checked.length === 0;
+        const master = document.getElementById('clone-select-all-tasks');
+        if (master) {
+            master.checked = checkboxes.length > 0 && checked.length === checkboxes.length;
+        }
+        if (typeof renderSelectedTaskClassSummary === 'function') {
+            renderSelectedTaskClassSummary('.clone-task-checkbox', 'clone-selected-class-summary');
+        }
+    }
+
+    async function analyzeSelectedCloneTasks() {
+        const projectId = document.getElementById('clone-source-project-select').value;
+        const checked = Array.from(document.querySelectorAll('.clone-task-checkbox:checked'));
+        const taskIds = checked.map(cb => parseInt(cb.value, 10)).filter(n => !isNaN(n));
+        if (!projectId || taskIds.length === 0) return;
+
+        const btn = document.getElementById('btn-analyze-clone-tasks');
+        if (btn) btn.disabled = true;
+        const spinner = document.getElementById('global-spinner');
+        if (spinner) spinner.classList.add('htmx-request');
+
+        try {
+            const resp = await fetch('/dataset-tools/analyze', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ project_id: parseInt(projectId, 10), task_ids: taskIds })
+            });
+            if (!resp.ok) {
+                const err = await resp.json().catch(() => ({}));
+                alert('Erro ao analisar dataset origem: ' + (err.detail || resp.statusText));
+                return;
+            }
+            const html = await resp.text();
+            const container = document.getElementById('clone-config-container');
+            container.innerHTML = html;
+
+            container.querySelectorAll('script').forEach(oldScript => {
+                const newScript = document.createElement('script');
+                Array.from(oldScript.attributes).forEach(attr => newScript.setAttribute(attr.name, attr.value));
+                newScript.appendChild(document.createTextNode(oldScript.innerHTML));
+                oldScript.parentNode.replaceChild(newScript, oldScript);
+            });
+
+            if (typeof restoreCloneConfigState === 'function') {
+                restoreCloneConfigState();
+            }
+            showCloneStep(3);
+        } catch (err) {
+            alert('Falha de comunicação ao analisar dataset: ' + err);
+        } finally {
+            if (btn) btn.disabled = false;
+            if (spinner) spinner.classList.remove('htmx-request');
+        }
+    }
+</script>
+{% endblock %}

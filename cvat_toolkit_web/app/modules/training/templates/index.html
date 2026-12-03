@@ -17,10 +17,11 @@
         </div>
         {% endif %}
 
-        <!-- Stepper Visual Superior Reutilizável (5 Etapas) -->
+        <!-- Stepper Visual Superior Reutilizável (6 Etapas) -->
         {{ render_stepper([
             {"label": "Projeto CVAT", "icon": "📁"},
             {"label": "Marcar Tarefas", "icon": "📋"},
+            {"label": "Tratamento", "icon": "✂️"},
             {"label": "Framework", "icon": "⚡"},
             {"label": "Configuração", "icon": "⚙️"},
             {"label": "Treinamento", "icon": "🚀"}
@@ -73,6 +74,13 @@
 
     // Cache persistente de configurações de treinamento na memória do navegador
     let savedTrainingConfig = {
+        crop_enabled: false,
+        crop_width: '640',
+        crop_height: '640',
+        crop_x: '0',
+        crop_y: '0',
+        crop_confirmed: false,
+        treatment_reference_source: 'cvat',
         framework: 'yolo26',
         train_all_images_choice: 'false',
         model_name_choice: 'yolo26n',
@@ -83,6 +91,7 @@
         epochs: '1000',
         batch: '16',
         image_size: '640',
+        use_native_resolution: false,
         device: 'auto'
     };
 
@@ -90,6 +99,13 @@
         const form = document.getElementById('train-start-form');
         if (!form) return;
         const fd = new FormData(form);
+        savedTrainingConfig.crop_enabled = !!form.querySelector('#crop_enabled')?.checked;
+        savedTrainingConfig.crop_width = fd.get('crop_width') || savedTrainingConfig.crop_width;
+        savedTrainingConfig.crop_height = fd.get('crop_height') || savedTrainingConfig.crop_height;
+        savedTrainingConfig.crop_x = fd.get('crop_x') || savedTrainingConfig.crop_x;
+        savedTrainingConfig.crop_y = fd.get('crop_y') || savedTrainingConfig.crop_y;
+        savedTrainingConfig.crop_confirmed = (typeof cropPositionConfirmed !== 'undefined') ? cropPositionConfirmed : savedTrainingConfig.crop_confirmed;
+        savedTrainingConfig.treatment_reference_source = fd.get('treatment_reference_source') || savedTrainingConfig.treatment_reference_source;
         savedTrainingConfig.framework = fd.get('framework') || savedTrainingConfig.framework;
         savedTrainingConfig.train_all_images_choice = fd.get('train_all_images_choice') || savedTrainingConfig.train_all_images_choice;
         savedTrainingConfig.model_name_choice = fd.get('model_name_choice') || savedTrainingConfig.model_name_choice;
@@ -99,6 +115,7 @@
         savedTrainingConfig.sample_limit = fd.get('sample_limit') || '';
         savedTrainingConfig.epochs = fd.get('epochs') || savedTrainingConfig.epochs;
         savedTrainingConfig.batch = fd.get('batch') || savedTrainingConfig.batch;
+        savedTrainingConfig.use_native_resolution = (form.querySelector('#resolution_mode')?.value === 'native');
         savedTrainingConfig.image_size = fd.get('image_size') || savedTrainingConfig.image_size;
         savedTrainingConfig.device = fd.get('device') || savedTrainingConfig.device;
     }
@@ -106,6 +123,22 @@
     function restoreConfigFromMemory() {
         const form = document.getElementById('train-start-form');
         if (!form) return;
+
+        const cropEl = form.querySelector('#crop_enabled');
+        if (cropEl) {
+            cropEl.checked = !!savedTrainingConfig.crop_enabled;
+            const cw = form.querySelector('#crop_width');
+            const ch = form.querySelector('#crop_height');
+            const cx = form.querySelector('#crop_x');
+            const cy = form.querySelector('#crop_y');
+            if (cw) cw.value = savedTrainingConfig.crop_width || '640';
+            if (ch) ch.value = savedTrainingConfig.crop_height || '640';
+            if (cx) cx.value = savedTrainingConfig.crop_x || '0';
+            if (cy) cy.value = savedTrainingConfig.crop_y || '0';
+            if (typeof window.restoreTreatmentState === 'function') {
+                window.restoreTreatmentState(savedTrainingConfig);
+            }
+        }
 
         if (savedTrainingConfig.framework) {
             const fw = form.querySelector('[name="framework"]');
@@ -158,6 +191,11 @@
             const is = form.querySelector('[name="image_size"]');
             if (is) is.value = savedTrainingConfig.image_size;
         }
+        const resMode = form.querySelector('#resolution_mode');
+        if (resMode) {
+            resMode.value = savedTrainingConfig.use_native_resolution ? 'native' : 'custom';
+            if (typeof onResolutionModeChange === 'function') onResolutionModeChange();
+        }
         if (savedTrainingConfig.device) {
             const dv = form.querySelector('[name="device"]');
             if (dv) dv.value = savedTrainingConfig.device;
@@ -171,11 +209,12 @@
         }
     }
 
-    function setWizardStep(stepNum, totalSteps = 5) {
+    function setWizardStep(stepNum, totalSteps = 6) {
         const s2 = document.getElementById('step-2-card');
         const s3 = document.getElementById('step-3-card');
         const s4 = document.getElementById('step-4-card');
         const s5 = document.getElementById('step-5-card');
+        const s6 = document.getElementById('step-6-card');
 
         for (let i = 1; i <= totalSteps; i++) {
             const nav = document.getElementById(`step-nav-${i}`);
@@ -186,7 +225,7 @@
             } else if (i === stepNum) {
                 nav.classList.add('active');
             } else {
-                const isUnlocked = (i === 2 && s2) || (i === 3 && s3) || (i === 4 && s4) || (i === 5 && s5);
+                const isUnlocked = (i === 2 && s2) || (i === 3 && s3) || (i === 4 && s4) || (i === 5 && s5) || (i === 6 && s6);
                 if (isUnlocked) {
                     nav.classList.add('unlocked');
                 }
@@ -215,6 +254,7 @@
         const s3 = document.getElementById('step-3-card');
         const s4 = document.getElementById('step-4-card');
         const s5 = document.getElementById('step-5-card');
+        const s6 = document.getElementById('step-6-card');
 
         // Validação suave de pré-requisitos sem alertas ou modais intrusivos
         if (stepNum >= 2 && !s2) {
@@ -225,15 +265,26 @@
             stepNum = s3 ? 3 : (s2 ? 2 : 1);
         } else if (stepNum >= 5 && !s5) {
             stepNum = s4 ? 4 : (s3 ? 3 : 1);
+        } else if (stepNum >= 6 && !s6) {
+            stepNum = s5 ? 5 : (s4 ? 4 : 1);
         }
 
-        // Validação obrigatória da modalidade antes de permitir ir para a Etapa 5
-        if (stepNum === 5) {
+        // Validação de tratamento: se crop está ativado na Etapa 3, exige confirmação visual do recorte
+        if (stepNum >= 4) {
+            const cropChecked = !!document.getElementById('crop_enabled')?.checked;
+            if (cropChecked && typeof cropPositionConfirmed !== 'undefined' && !cropPositionConfirmed) {
+                alert('Você ativou o Recorte na Etapa 3 (Tratamento). Clique em "Configurar & Posicionar Recorte" e registre a área desejada antes de avançar.');
+                stepNum = 3;
+            }
+        }
+
+        // Validação obrigatória da modalidade antes de permitir ir para a Etapa 6
+        if (stepNum === 6) {
             const modeSelect = document.getElementById('train-mode');
             if (modeSelect && !modeSelect.value) {
                 modeSelect.classList.add('is-invalid');
                 modeSelect.focus();
-                alert('Por favor, selecione o Tipo de Treinamento (Detection ou Segmentation) na Etapa 4 antes de avançar.');
+                alert('Por favor, selecione o Tipo de Treinamento (Detection ou Segmentation) na Etapa 5 antes de avançar.');
                 return;
             } else if (modeSelect) {
                 modeSelect.classList.remove('is-invalid');
@@ -246,9 +297,10 @@
         if (s3) s3.style.display = (stepNum === 3) ? 'block' : 'none';
         if (s4) s4.style.display = (stepNum === 4) ? 'block' : 'none';
         if (s5) s5.style.display = (stepNum === 5) ? 'block' : 'none';
+        if (s6) s6.style.display = (stepNum === 6) ? 'block' : 'none';
 
-        if (stepNum === 5 && typeof updateStep5Summary === 'function') {
-            updateStep5Summary();
+        if (stepNum === 6 && typeof updateStep6Summary === 'function') {
+            updateStep6Summary();
         }
 
         setWizardStep(stepNum);
@@ -256,11 +308,11 @@
     }
 
     function onStepperClick(stepNum) {
-        const s1 = document.getElementById('step-1-card');
         const s2 = document.getElementById('step-2-card');
         const s3 = document.getElementById('step-3-card');
         const s4 = document.getElementById('step-4-card');
         const s5 = document.getElementById('step-5-card');
+        const s6 = document.getElementById('step-6-card');
 
         // Permite navegar apenas para etapas que já foram carregadas/desbloqueadas
         if (stepNum === 1) {
@@ -273,8 +325,9 @@
             showTrainingStep(4);
         } else if (stepNum === 5 && s5) {
             showTrainingStep(5);
+        } else if (stepNum === 6 && s6) {
+            showTrainingStep(6);
         }
-        // Se a etapa futura ainda não foi alcançada, ignora silenciosamente sem abrir popup/modal
     }
 
     // Intercepta troca de projeto para perguntar se tem certeza caso etapas seguintes já estejam abertas
@@ -328,7 +381,7 @@
         const mode = formData.get('mode');
         if (!mode) {
             alert('Por favor, selecione o Tipo de Treinamento (Detection ou Segmentation).');
-            showTrainingStep(4);
+            showTrainingStep(5);
             const modeSelect = document.getElementById('train-mode');
             if (modeSelect) {
                 modeSelect.classList.add('is-invalid');
@@ -337,6 +390,8 @@
             return;
         }
 
+        const cropEnabled = !!form.querySelector('#crop_enabled')?.checked;
+        const useNativeResolution = (form.querySelector('#resolution_mode')?.value === 'native');
         const payload = {
             project_id: parseInt(formData.get('project_id')),
             task_ids: taskIds,
@@ -348,9 +403,16 @@
             sample_limit: sampleLimit ? parseInt(sampleLimit) : null,
             epochs: parseInt(formData.get('epochs') || 1000),
             batch: parseInt(formData.get('batch') || 16),
-            image_size: parseInt(formData.get('image_size') || 640),
+            image_size: parseInt(form.querySelector('#train-image-size')?.value || 640),
+            use_native_resolution: useNativeResolution,
             device: formData.get('device') || 'auto',
-            framework: modelChoice.startsWith('yolo26') ? 'yolo26' : (formData.get('framework') || 'yolo11')
+            framework: modelChoice.startsWith('yolo26') ? 'yolo26' : (formData.get('framework') || 'yolo11'),
+            crop_enabled: cropEnabled,
+            crop_x: cropEnabled ? parseInt(formData.get('crop_x') || '0', 10) : null,
+            crop_y: cropEnabled ? parseInt(formData.get('crop_y') || '0', 10) : null,
+            crop_width: cropEnabled ? parseInt(formData.get('crop_width') || '640', 10) : null,
+            crop_height: cropEnabled ? parseInt(formData.get('crop_height') || '640', 10) : null,
+            treatment_reference_source: formData.get('treatment_reference_source') || 'cvat'
         };
 
         const btn = document.getElementById('start-train-btn');

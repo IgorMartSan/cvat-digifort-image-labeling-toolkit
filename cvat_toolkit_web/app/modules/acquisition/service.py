@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional
 
 from urllib.parse import urlparse
@@ -11,11 +12,25 @@ from app.core.acquisition_manager import (
     acquisition_manager,
     build_digifort_http_url,
     extract_camera_name_from_url,
+    save_acquisition_config,
     save_camera_url,
     sync_pipeline_files,
     test_snapshot_capture,
 )
-from app.modules.acquisition.schemas import CreateWorkerRequest, TestSnapshotRequest
+from app.frameworks.yolo.predictor import (
+    get_model_labels_info,
+    resolve_model_checkpoint_path,
+)
+from app.modules.acquisition.schemas import (
+    CreateWorkerRequest,
+    SaveAcquisitionConfigRequest,
+    TestSnapshotRequest,
+)
+
+
+def get_filter_model_labels_service(model_checkpoint: str) -> Dict[str, Any]:
+    """Carrega e retorna as labels cadastradas de um modelo YOLO para filtro de captura."""
+    return get_model_labels_info(model_checkpoint)
 
 
 def sanitize_folder_name(name: str) -> str:
@@ -87,6 +102,39 @@ def create_worker_service(req: CreateWorkerRequest) -> Dict[str, Any]:
             password=req.password or "",
         )
 
+    interval_mode = req.interval_mode if req.interval_mode in {"fixed", "clock_aligned"} else "fixed"
+    clock_minutes = max(1, min(60, int(req.clock_minutes))) if req.clock_minutes is not None else None
+    clock_seconds = max(1, min(60, int(req.clock_seconds))) if req.clock_seconds is not None else None
+
+    crop_enabled = bool(
+        req.crop_enabled
+        and req.crop_width is not None
+        and req.crop_height is not None
+        and int(req.crop_width) > 0
+        and int(req.crop_height) > 0
+    )
+    crop_x = max(0, int(req.crop_x or 0)) if crop_enabled else None
+    crop_y = max(0, int(req.crop_y or 0)) if crop_enabled else None
+    crop_width = max(1, int(req.crop_width)) if crop_enabled else None
+    crop_height = max(1, int(req.crop_height)) if crop_enabled else None
+
+    model_filter_enabled = bool(getattr(req, "model_filter_enabled", False))
+    filter_model_checkpoint = (getattr(req, "filter_model_checkpoint", None) or "").strip() if model_filter_enabled else ""
+    filter_labels: List[str] = []
+    if model_filter_enabled:
+        seen_lbls = set()
+        for lbl in getattr(req, "filter_labels", []) or []:
+            clean_lbl = str(lbl).strip()
+            if clean_lbl and clean_lbl.casefold() not in seen_lbls:
+                seen_lbls.add(clean_lbl.casefold())
+                filter_labels.append(clean_lbl)
+        if not filter_model_checkpoint:
+            raise ValueError("Selecione um modelo treinado para ativar o filtro por IA.")
+        resolve_model_checkpoint_path(filter_model_checkpoint)
+        if not filter_labels:
+            raise ValueError("Selecione ao menos uma label do modelo para verificar no filtro por IA.")
+    filter_confidence = max(0.01, min(1.0, float(getattr(req, "filter_confidence", 0.50) or 0.50)))
+
     cfg = AcquisitionWorkerConfig(
         id=worker_id,
         camera_name=clean_name,
@@ -102,6 +150,9 @@ def create_worker_service(req: CreateWorkerRequest) -> Dict[str, Any]:
         cvat_organization=req.cvat_organization or "",
         task_prefix=(req.task_prefix or "").strip(),
         interval_seconds=max(req.interval_seconds, 1.0),
+        interval_mode=interval_mode,
+        clock_minutes=clock_minutes,
+        clock_seconds=clock_seconds,
         images_per_task=max(req.images_per_task, 1),
         auto_remove=req.auto_remove,
         ptz_pan=req.ptz_pan,
@@ -113,6 +164,15 @@ def create_worker_service(req: CreateWorkerRequest) -> Dict[str, Any]:
         capture_mode=req.capture_mode,
         start_date=req.start_date,
         end_date=req.end_date,
+        crop_enabled=crop_enabled,
+        crop_x=crop_x,
+        crop_y=crop_y,
+        crop_width=crop_width,
+        crop_height=crop_height,
+        model_filter_enabled=model_filter_enabled,
+        filter_model_checkpoint=filter_model_checkpoint,
+        filter_labels=filter_labels,
+        filter_confidence=filter_confidence,
         sync_pipeline=req.sync_pipeline,
     )
 
@@ -123,7 +183,30 @@ def create_worker_service(req: CreateWorkerRequest) -> Dict[str, Any]:
             pass
 
     worker = acquisition_manager.create_worker(cfg, auto_start=req.auto_start)
-    return worker.to_dict()
+    cfg_payload = {k: v for k, v in asdict(cfg).items() if k != "id"}
+    saved_profile = save_acquisition_config(
+        cfg_payload,
+        profile_id=req.saved_config_id,
+        profile_name=req.saved_config_name,
+    )
+    res = worker.to_dict()
+    res["saved_config_id"] = saved_profile.get("id")
+    res["saved_config_name"] = saved_profile.get("profile_name")
+    return res
+
+
+def save_acquisition_config_service(req: SaveAcquisitionConfigRequest) -> Dict[str, Any]:
+    """Salva ou atualiza uma configuração completa de coleta (Etapas 1 a 4)."""
+    payload = req.model_dump()
+    snap_url = (req.direct_url or req.snapshot_url or "").strip()
+    if snap_url:
+        payload["snapshot_url"] = snap_url
+        save_camera_url(snap_url)
+    return save_acquisition_config(
+        payload,
+        profile_id=req.id,
+        profile_name=req.profile_name,
+    )
 
 
 def list_active_workers_service() -> List[Dict[str, Any]]:

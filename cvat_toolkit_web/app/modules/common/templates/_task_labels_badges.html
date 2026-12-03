@@ -1,0 +1,20 @@
+{% macro render_task_class_badges(task) -%}
+{% set class_counts = task.class_counts if task.class_counts is defined and task.class_counts else {} %}
+{% set empty_cnt = task.empty_images_count | default(0) | int %}
+{% set total_lbls = task.total_labels | default(0) | int %}
+<div class="d-flex flex-wrap gap-1 align-items-center">
+    {% for cls_name, cnt in class_counts.items() %}
+    <span class="badge bg-secondary-subtle text-dark border" style="font-size: 0.75rem;">
+        {{ cls_name }}: <strong>{{ cnt }}</strong>
+    </span>
+    {% endfor %}
+    {% if total_lbls == 0 and empty_cnt == 0 and not class_counts %}
+    <span class="badge bg-light text-muted border" style="font-size: 0.75rem;">0 labels</span>
+    {% endif %}
+    {% if empty_cnt > 0 %}
+    <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle" style="font-size: 0.75rem;" title="Imagens ativas sem nenhuma marcação nesta tarefa">
+        Sem classe: <strong>{{ empty_cnt }}</strong>/{{ task.images_count | default(empty_cnt) }}
+    </span>
+    {% endif %}
+</div>
+{%- endmacro %}

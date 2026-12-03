@@ -27,9 +27,10 @@ class YoloTrainer(BaseTrainer):
         output_dir: Path,
         seed: int = 42,
         include_empty: bool = False,
+        crop_cfg: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         yaml_path, counts = build_yolo_dataset(
-            items, mode, label_names, output_dir, seed=seed, include_empty=include_empty
+            items, mode, label_names, output_dir, seed=seed, include_empty=include_empty, crop_cfg=crop_cfg
         )
         return {"yaml_path": yaml_path, "counts": counts}
 
@@ -46,6 +47,7 @@ class YoloTrainer(BaseTrainer):
         weights: Optional[str] = None,
         model_name: Optional[str] = None,
         log_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        rect: bool = False,
     ) -> Path:
         from ultralytics import YOLO
 
@@ -80,9 +82,10 @@ class YoloTrainer(BaseTrainer):
                 resolved_weights = str(candidate)
 
         if log_callback:
+            rect_tag = " (rect=True, tamanho normal)" if rect else ""
             log_callback({
                 "type": "log",
-                "text": f"Iniciando treinamento com pesos base '{resolved_weights}', {epochs} épocas, batch {batch}, imgsz {image_size}...",
+                "text": f"Iniciando treinamento com pesos base '{resolved_weights}', {epochs} épocas, batch {batch}, imgsz {image_size}{rect_tag}...",
             })
 
         model = YOLO(resolved_weights)
@@ -122,6 +125,7 @@ class YoloTrainer(BaseTrainer):
             name="training",
             exist_ok=True,
             cache="disk",
+            rect=rect,
             verbose=False,
             workers=2,
         )

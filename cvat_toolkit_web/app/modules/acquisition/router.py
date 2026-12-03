@@ -6,20 +6,36 @@ from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.core.acquisition_manager import (
+    acquisition_manager,
     delete_camera_url,
+    delete_saved_acquisition_config,
+    extract_camera_name_from_url,
     format_saved_camera_item,
+    get_saved_acquisition_config,
+    get_saved_acquisition_configs,
     get_saved_camera_urls,
 )
 from app.core.config import Settings
 from app.core.cvat import list_organizations, list_projects
 from app.core.templates import templates
-from app.modules.acquisition.schemas import CreateWorkerRequest, TestSnapshotRequest
+from app.frameworks.yolo.trainer import list_available_models
+from app.modules.acquisition.schemas import (
+    CreateWorkerRequest,
+    SaveAcquisitionConfigRequest,
+    TestSnapshotRequest,
+)
 from app.modules.acquisition.service import (
     control_worker_service,
     create_worker_service,
     delete_worker_service,
+    get_filter_model_labels_service,
     list_active_workers_service,
+    save_acquisition_config_service,
     test_camera_snapshot_service,
+)
+from app.modules.training.service import (
+    group_models_by_project,
+    list_trained_models_service,
 )
 
 router = APIRouter(prefix="/acquisition", tags=["Acquisition"])
@@ -31,7 +47,11 @@ async def acquisition_index():
 
 
 @router.get("/digifort", response_class=HTMLResponse)
-async def digifort_wizard_page(request: Request):
+async def digifort_wizard_page(
+    request: Request,
+    config_id: Optional[str] = Query(None),
+    worker_id: Optional[str] = Query(None),
+):
     """Página do fluxo guiado passo a passo para configuração de câmera Digifort."""
     try:
         projects = list_projects()
@@ -46,6 +66,26 @@ async def digifort_wizard_page(request: Request):
     default_org = os.getenv("CVAT_ORGANIZATION", "")
     saved_urls = get_saved_camera_urls()
     saved_cameras = [format_saved_camera_item(u) for u in saved_urls]
+    saved_configs = get_saved_acquisition_configs()
+    try:
+        trained_models = list_trained_models_service()
+        filter_models = [m for m in trained_models if m.get("has_weights")]
+        if not filter_models:
+            filter_models = list_available_models()
+        filter_models_by_project = group_models_by_project(filter_models)
+    except Exception:
+        filter_models = []
+        filter_models_by_project = {}
+
+    initial_config = None
+    if config_id:
+        initial_config = get_saved_acquisition_config(config_id)
+    elif worker_id:
+        w = acquisition_manager.get_worker(worker_id)
+        if w:
+            wd = w.to_dict()
+            wd["project_mode"] = "existing" if wd.get("cvat_project_id") else "new"
+            initial_config = wd
 
     return templates.TemplateResponse(
         request=request,
@@ -61,8 +101,24 @@ async def digifort_wizard_page(request: Request):
             "cvat_host": settings.host,
             "saved_urls": saved_urls,
             "saved_cameras": saved_cameras,
+            "saved_configs": saved_configs,
+            "initial_config": initial_config,
+            "filter_models": filter_models,
+            "filter_models_by_project": filter_models_by_project,
         },
     )
+
+
+@router.get("/model-labels")
+async def get_model_labels_endpoint(model_checkpoint: str = Query(...)):
+    """Retorna as labels cadastradas de um modelo treinado para seleção na etapa Filtro IA."""
+    try:
+        info = get_filter_model_labels_service(model_checkpoint)
+        return JSONResponse({"success": True, **info})
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Não foi possível carregar labels do modelo: {exc}")
 
 
 @router.get("/saved-urls")
@@ -80,6 +136,34 @@ async def delete_saved_url_endpoint(url: str = Query(...)):
     urls = get_saved_camera_urls()
     cameras = [format_saved_camera_item(u) for u in urls]
     return JSONResponse({"success": ok, "urls": urls, "cameras": cameras})
+
+
+@router.get("/saved-configs")
+async def list_saved_configs_endpoint():
+    """Retorna todas as configurações completas de coleta salvas."""
+    return JSONResponse({"configs": get_saved_acquisition_configs()})
+
+
+@router.post("/saved-configs")
+async def save_config_endpoint(req: SaveAcquisitionConfigRequest):
+    """Salva ou atualiza uma configuração completa de coleta (Etapas 1 a 4)."""
+    saved = save_acquisition_config_service(req)
+    return JSONResponse(
+        {
+            "success": True,
+            "config": saved,
+            "configs": get_saved_acquisition_configs(),
+        }
+    )
+
+
+@router.delete("/saved-configs/{config_id}")
+async def delete_saved_config_endpoint(config_id: str):
+    """Exclui uma configuração completa salva."""
+    ok = delete_saved_acquisition_config(config_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Configuração salva não encontrada.")
+    return JSONResponse({"success": True, "configs": get_saved_acquisition_configs()})
 
 
 @router.get("/workers", response_class=HTMLResponse)
@@ -161,10 +245,46 @@ async def create_worker_endpoint(request: Request):
 
         ptz_mode = str(form.get("ptz_mode") or "any")
         capture_mode = str(form.get("capture_mode") or "live")
+        interval_mode_raw = str(form.get("interval_mode") or "fixed").strip().lower()
+        interval_mode = interval_mode_raw if interval_mode_raw in {"fixed", "clock_aligned"} else "fixed"
+        clock_min_raw = form.get("clock_minutes")
+        clock_sec_raw = form.get("clock_seconds")
+        clock_minutes = max(1, min(60, int(clock_min_raw))) if clock_min_raw and str(clock_min_raw).strip().isdigit() else None
+        clock_seconds = max(1, min(60, int(clock_sec_raw))) if clock_sec_raw and str(clock_sec_raw).strip().isdigit() else None
         start_date = form.get("start_date") or None
         end_date = form.get("end_date") or None
         sync_pipeline = str(form.get("sync_pipeline", "")).lower() in {"true", "1", "on"}
         task_prefix = (form.get("task_prefix") or "").strip()
+
+        def _opt_int(val: Any, min_val: int = 0) -> Optional[int]:
+            if val is None or str(val).strip() == "":
+                return None
+            try:
+                parsed = int(float(str(val).strip()))
+                return max(min_val, parsed)
+            except Exception:
+                return None
+
+        crop_enabled = str(form.get("crop_enabled", "")).lower() in {"true", "1", "on"}
+        crop_x = _opt_int(form.get("crop_x"), 0)
+        crop_y = _opt_int(form.get("crop_y"), 0)
+        crop_width = _opt_int(form.get("crop_width"), 1)
+        crop_height = _opt_int(form.get("crop_height"), 1)
+
+        model_filter_enabled = str(form.get("model_filter_enabled", "")).lower() in {"true", "1", "on"}
+        filter_model_checkpoint = (form.get("filter_model_checkpoint") or "").strip() or None
+        filter_labels_raw = form.getlist("filter_labels")
+        filter_labels: list[str] = []
+        for item in filter_labels_raw:
+            for part in str(item).split(","):
+                clean = part.strip()
+                if clean and clean not in filter_labels:
+                    filter_labels.append(clean)
+        try:
+            filter_conf_raw = form.get("filter_confidence")
+            filter_confidence = max(0.01, min(1.0, float(filter_conf_raw))) if filter_conf_raw not in (None, "") else 0.50
+        except Exception:
+            filter_confidence = 0.50
 
         cam_name = (form.get("camera_name") or "").strip()
         if not cam_name or cam_name == "camera_01":
@@ -191,6 +311,9 @@ async def create_worker_endpoint(request: Request):
             cvat_organization=form.get("cvat_organization", ""),
             task_prefix=task_prefix,
             interval_seconds=float(form.get("interval_seconds") or 600.0),
+            interval_mode=interval_mode,
+            clock_minutes=clock_minutes,
+            clock_seconds=clock_seconds,
             images_per_task=int(form.get("images_per_task") or 200),
             auto_remove=form.get("auto_remove") in {"true", "1", "on"},
             auto_start=True,
@@ -203,10 +326,24 @@ async def create_worker_endpoint(request: Request):
             capture_mode=capture_mode,
             start_date=start_date,
             end_date=end_date,
+            crop_enabled=crop_enabled,
+            crop_x=crop_x,
+            crop_y=crop_y,
+            crop_width=crop_width,
+            crop_height=crop_height,
+            model_filter_enabled=model_filter_enabled,
+            filter_model_checkpoint=filter_model_checkpoint,
+            filter_labels=filter_labels,
+            filter_confidence=filter_confidence,
+            saved_config_id=(form.get("saved_config_id") or "").strip() or None,
+            saved_config_name=(form.get("saved_config_name") or "").strip() or None,
             sync_pipeline=sync_pipeline,
         )
 
-    worker = create_worker_service(req)
+    try:
+        worker = create_worker_service(req)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     # Se chamada via formulário tradicional ou HTMX
     if "text/html" in request.headers.get("accept", ""):
         return RedirectResponse(url="/acquisition/workers", status_code=303)

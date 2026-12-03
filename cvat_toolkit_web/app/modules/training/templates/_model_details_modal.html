@@ -36,6 +36,13 @@
                     <div>
                         <strong class="text-dark">Data:</strong> {{ d.trained_at_formatted }}
                     </div>
+                    {% if d.treatment and d.treatment.crop_enabled %}
+                    <div>
+                        <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle font-monospace">
+                            ✂️ Recorte: {{ d.treatment.crop_width }}×{{ d.treatment.crop_height }}px (X={{ d.treatment.crop_x }}, Y={{ d.treatment.crop_y }})
+                        </span>
+                    </div>
+                    {% endif %}
                 </div>
 
                 <!-- Action Buttons -->
@@ -91,6 +98,38 @@
 
                     <!-- ABA 1: GRÁFICOS & CURVAS -->
                     <div class="tab-pane fade show active" id="tab-plots" role="tabpanel">
+                        {% if d.treatment and d.treatment.crop_enabled %}
+                        <div class="card-neutral p-3 mb-4 border border-info-subtle bg-light">
+                            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                                <div class="d-flex align-items-center gap-2 flex-wrap">
+                                    <span class="badge bg-info text-dark">✂️ Tratamento / Posicionamento ROI</span>
+                                    <span class="fw-bold small font-monospace">
+                                        Recorte: {{ d.treatment.crop_width }}×{{ d.treatment.crop_height }}px em (X={{ d.treatment.crop_x }}, Y={{ d.treatment.crop_y }})
+                                    </span>
+                                    {% if d.treatment.original_width and d.treatment.original_height %}
+                                    <span class="badge bg-secondary-subtle text-secondary border small">
+                                        Original: {{ d.treatment.original_width }}×{{ d.treatment.original_height }}px
+                                    </span>
+                                    {% endif %}
+                                    {% if d.treatment.annotations_kept is defined %}
+                                    <span class="badge bg-success-subtle text-success border small">
+                                        Anotações mantidas: {{ d.treatment.annotations_kept }}/{{ d.treatment.annotations_before }}
+                                    </span>
+                                    {% endif %}
+                                </div>
+                                {% if d.roi_preview_url %}
+                                <a href="{{ d.roi_preview_url }}" target="_blank" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size: 0.8rem;">
+                                    🔍 Abrir Preview ROI
+                                </a>
+                                {% endif %}
+                            </div>
+                            {% if d.roi_preview_url %}
+                            <div class="text-center bg-dark p-2 rounded">
+                                <img src="{{ d.roi_preview_url }}" alt="roi_preview.jpg" class="img-fluid rounded" style="max-height: 360px; width: auto; object-fit: contain;">
+                            </div>
+                            {% endif %}
+                        </div>
+                        {% endif %}
                         {% if d.plots %}
                             <!-- Destaque para results.png se existir -->
                             {% for p in d.plots if p.name == 'results.png' %}

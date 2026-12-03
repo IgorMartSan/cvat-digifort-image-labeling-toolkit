@@ -39,6 +39,14 @@
                         <span class="badge bg-danger-subtle text-danger border border-danger-subtle px-2 py-1 fw-bold">
                             🟡 Reconectando (13s)
                         </span>
+                        {% elif w.status == 'error' %}
+                        <span class="badge bg-danger text-white px-2 py-1 fw-bold">
+                            ❌ Erro
+                        </span>
+                        {% elif w.status == 'completed' %}
+                        <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle px-2 py-1 fw-bold">
+                            🏁 Concluído
+                        </span>
                         {% else %}
                         <span class="badge bg-secondary-subtle text-secondary border px-2 py-1 fw-bold">
                             ⏹️ Parado
@@ -116,8 +124,21 @@
                     {% endif %}
                     <div class="d-flex justify-content-between mb-1">
                         <span class="text-muted">Regra de Lote:</span>
-                        <span class="text-dark">Foto a cada {{ w.interval_seconds|int }}s • Task a cada {{ w.images_per_task }} fotos</span>
+                        <span class="text-dark">
+                            {% if w.interval_mode == 'clock_aligned' %}
+                            Múltiplos (min /{{ w.clock_minutes or 1 }} • seg {{ ':00' if (w.clock_seconds or 60) == 60 else '/' ~ w.clock_seconds }})
+                            {% else %}
+                            Foto a cada {{ w.interval_seconds|int }}s
+                            {% endif %}
+                            • Task a cada {{ w.images_per_task }} fotos
+                        </span>
                     </div>
+                    {% if w.crop_enabled and w.crop_width and w.crop_height %}
+                    <div class="d-flex justify-content-between mb-1">
+                        <span class="text-muted">Recorte (ROI):</span>
+                        <span class="text-primary fw-bold">{{ w.crop_width }}x{{ w.crop_height }}px (X={{ w.crop_x or 0 }}, Y={{ w.crop_y or 0 }})</span>
+                    </div>
+                    {% endif %}
                     <div class="d-flex justify-content-between mb-1">
                         <span class="text-muted">Modo de Operação:</span>
                         <span class="text-dark fw-semibold">
@@ -174,9 +195,9 @@
                     <div class="d-flex align-items-center justify-content-between mb-1">
                         <span class="text-muted small fw-bold" style="font-size: 0.72rem;">Logs Recentes do Worker:</span>
                     </div>
-                    <div class="bg-dark text-light p-2 rounded font-monospace small" style="font-size: 0.72rem; max-height: 110px; overflow-y: auto;">
+                    <div class="bg-dark text-light p-2 rounded font-monospace small" style="font-size: 0.72rem; max-height: 150px; overflow-y: auto;">
                         {% for log in w.logs %}
-                        <div class="text-truncate">{{ log }}</div>
+                        <div class="text-break mb-1" title="{{ log }}">{{ log }}</div>
                         {% endfor %}
                     </div>
                 </div>
@@ -184,8 +205,8 @@
             </div>
 
             <!-- Botões de Ação do Worker -->
-            <div class="d-flex align-items-center justify-content-between pt-2 border-top">
-                <div class="d-flex gap-2">
+            <div class="d-flex align-items-center justify-content-between pt-2 border-top flex-wrap gap-2">
+                <div class="d-flex gap-2 align-items-center flex-wrap">
                     {% if w.status == 'running' %}
                     <button type="button" class="btn btn-xs btn-outline-warning py-1 px-2 small" onclick="controlWorker('{{ w.id }}', 'pause')">
                         ⏸️ Pausar
@@ -194,22 +215,29 @@
                     <button type="button" class="btn btn-xs btn-outline-success py-1 px-2 small" onclick="controlWorker('{{ w.id }}', 'resume')">
                         ▶️ Retomar
                     </button>
+                    {% elif w.status == 'completed' %}
+                    <span class="text-success small fw-semibold d-inline-flex align-items-center">✅ Coleta finalizada</span>
                     {% else %}
                     <button type="button" class="btn btn-xs btn-outline-success py-1 px-2 small" onclick="controlWorker('{{ w.id }}', 'start')">
                         ▶️ Iniciar
                     </button>
                     {% endif %}
 
-                    {% if w.status != 'stopped' %}
+                    {% if w.status not in ['stopped', 'completed'] %}
                     <button type="button" class="btn btn-xs btn-outline-secondary py-1 px-2 small" onclick="controlWorker('{{ w.id }}', 'stop')">
                         ⏹️ Parar
                     </button>
                     {% endif %}
                 </div>
 
-                <button type="button" class="btn btn-xs btn-outline-danger py-1 px-2 small" onclick="deleteWorker('{{ w.id }}', this)">
-                    🗑️ Excluir
-                </button>
+                <div class="d-flex gap-2 align-items-center">
+                    <a href="/acquisition/digifort?worker_id={{ w.id }}" class="btn btn-xs btn-outline-primary py-1 px-2 small text-decoration-none" title="Abrir configuração completa deste worker para alterar e coletar mais imagens">
+                        ⚙️ Reutilizar / Alterar
+                    </a>
+                    <button type="button" class="btn btn-xs btn-outline-danger py-1 px-2 small" onclick="deleteWorker('{{ w.id }}', this)">
+                        🗑️ Excluir
+                    </button>
+                </div>
             </div>
         </div>
     </div>

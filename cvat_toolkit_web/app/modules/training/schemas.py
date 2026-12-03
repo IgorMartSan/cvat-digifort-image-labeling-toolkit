@@ -21,5 +21,12 @@ class StartTrainRequest(BaseModel):
     epochs: int = Field(default=1000, ge=1, le=10000)
     batch: int = Field(default=16, ge=-1)
     image_size: int = Field(default=640, ge=32)
+    use_native_resolution: bool = False
     device: str = "auto"
     framework: str = "yolo11"
+    crop_enabled: bool = False
+    crop_x: Optional[int] = Field(default=None, ge=0)
+    crop_y: Optional[int] = Field(default=None, ge=0)
+    crop_width: Optional[int] = Field(default=None, ge=1)
+    crop_height: Optional[int] = Field(default=None, ge=1)
+    treatment_reference_source: Optional[str] = None

@@ -25,16 +25,60 @@
         </div>
         {% endif %}
 
-        <!-- Stepper Visual Superior (4 Etapas Guiadas) -->
+        <!-- Stepper Visual Superior (5 Etapas Guiadas) -->
         {{ render_stepper([
             {"label": "Destino CVAT", "icon": "📁"},
             {"label": "Conexão Câmera", "icon": "🎥"},
+            {"label": "Tratamento", "icon": "✂️"},
             {"label": "Lote & Coleta", "icon": "⚙️"},
             {"label": "Revisão & Ativação", "icon": "🚀"}
         ], active_step=1, on_step_click="onStepperClick") }}
 
+        <!-- Barra de Configurações Salvas (Todos os Passos) -->
+        <div class="card-neutral mb-3 p-3 bg-light border" id="saved-configs-bar">
+            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                <div class="d-flex align-items-center gap-2">
+                    <span class="fw-bold small text-dark">💾 Configurações Salvas (Passos 1 a 4):</span>
+                    <span class="badge bg-white text-secondary border" id="saved-config-status-badge">Nova configuração</span>
+                </div>
+                <span class="text-muted small" style="font-size: 0.74rem;">
+                    Carregue uma coleta anterior para repetir/coletar mais imagens ou altere qualquer passo e salve.
+                </span>
+            </div>
+            <div class="row g-2 align-items-center">
+                <div class="col-lg-5">
+                    <div class="input-group input-group-sm">
+                        <select class="form-select font-monospace small" id="saved_configs_select" onchange="onSavedConfigSelected(this.value)">
+                            <option value="">-- Nova configuração do zero --</option>
+                            {% for sc in saved_configs %}
+                            <option value="{{ sc.id }}">
+                                ⚙️ {{ sc.profile_name }}
+                            </option>
+                            {% endfor %}
+                        </select>
+                        <button type="button" class="btn btn-outline-danger" id="btn-delete-saved-config" onclick="deleteSelectedSavedConfig()" title="Excluir configuração salva" disabled>
+                            🗑️
+                        </button>
+                    </div>
+                </div>
+                <div class="col-lg-4">
+                    <input type="text" class="form-control form-control-sm" id="saved_config_name_input" placeholder="Nome da configuração (opcional)" oninput="syncSavedConfigMeta()">
+                </div>
+                <div class="col-lg-3 d-flex gap-1 justify-content-lg-end flex-wrap">
+                    <button type="button" class="btn btn-sm btn-outline-primary px-2" id="btn-save-config-profile" onclick="saveCurrentConfigProfile(false)">
+                        💾 Salvar Config
+                    </button>
+                    <button type="button" class="btn btn-sm btn-outline-secondary px-2" id="btn-save-config-as-new" onclick="saveCurrentConfigProfile(true)" style="display: none;" title="Salvar uma cópia como novo perfil">
+                        📑 Como Novo
+                    </button>
+                </div>
+            </div>
+        </div>
+
         <form id="acquisition-form" method="POST" action="/acquisition/workers" onsubmit="return validateForm()">
             <!-- Campos Ocultos para compatibilidade com o backend -->
+            <input type="hidden" name="saved_config_id" id="form_saved_config_id" value="">
+            <input type="hidden" name="saved_config_name" id="form_saved_config_name" value="">
             <input type="hidden" name="camera_name" id="camera_name" value="">
             <input type="hidden" name="source_type" id="form_source_type" value="rtsp">
             <input type="hidden" name="digifort_host" id="form_digifort_host" value="">
@@ -339,7 +383,7 @@
 
                         <div class="mt-2 text-muted small d-flex justify-content-between align-items-center flex-wrap gap-1">
                             <span id="ptz-status-text" class="small">Status: Câmera livre</span>
-                            <span class="badge bg-secondary-subtle text-secondary border small">💡 Presets disponíveis na Etapa 3</span>
+                            <span class="badge bg-secondary-subtle text-secondary border small">💡 Presets disponíveis na Etapa 4</span>
                         </div>
                     </div>
                 </div>
@@ -349,17 +393,113 @@
                         ⬅ Voltar
                     </button>
                     <button type="button" class="btn btn-sm btn-primary px-3" onclick="goToStep(3)">
-                        Avançar para Lote & Coleta ➔
+                        Avançar para Tratamento ➔
                     </button>
                 </div>
             </div>
 
             <!-- ============================================================== -->
-            <!-- ETAPA 3: Política de Lote, Intervalo, PTZ & Modo Histórico     -->
+            <!-- ETAPA 3: Tratamento da Imagem (Recorte / ROI)                  -->
             <!-- ============================================================== -->
             <div class="card-neutral mb-4 p-3" id="step-3-card" style="display: none;">
                 <div class="d-flex align-items-center mb-2">
                     <span class="step-header-tag">3</span>
+                    <span class="fw-bold">Tratamento da Imagem</span>
+                </div>
+                <p class="text-muted small mb-3">
+                    Configure modificações aplicadas às imagens capturadas antes de salvá-las (como recorte de área específica).
+                </p>
+
+                <!-- Recorte de Área Específica (Crop / ROI) -->
+                <div class="p-3 bg-light rounded border" id="crop-feature-card">
+                    <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" name="crop_enabled" id="crop_enabled" value="true" onchange="onCropEnabledToggle()">
+                        <label class="form-check-label fw-bold small text-dark cursor-pointer" for="crop_enabled">
+                            ✂️ Recortar Área Específica da Imagem ao Salvar (Opcional)
+                        </label>
+                    </div>
+                    <div class="text-muted small mt-1 ps-4">
+                        Define uma dimensão fixa (ex: 640×640) e uma posição inicial (X, Y) na imagem da câmera para recortar cada foto automaticamente antes de salvar.
+                    </div>
+
+                    <div id="crop-config-panel" class="mt-3 pt-3 border-top" style="display: none;">
+                        <!-- Valores registrados que serão enviados com o formulário após configuração no modal -->
+                        <input type="hidden" name="crop_width" id="crop_width" value="640">
+                        <input type="hidden" name="crop_height" id="crop_height" value="640">
+                        <input type="hidden" name="crop_x" id="crop_x" value="0">
+                        <input type="hidden" name="crop_y" id="crop_y" value="0">
+
+                        <div class="p-3 bg-white rounded border">
+                            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
+                                <div>
+                                    <span class="small fw-bold text-dark d-block">Configuração Visual na Imagem da Câmera</span>
+                                    <span class="text-muted small" style="font-size: 0.78rem;">
+                                        Abra o modal para escolher as dimensões (ex: 640×640) e posicionar o quadrado sobre a imagem. Depois, os valores ficam registrados abaixo.
+                                    </span>
+                                </div>
+                                <button type="button" class="btn btn-sm btn-primary px-3" id="btn-open-crop-modal" onclick="openCropModal()">
+                                    📐 Configurar &amp; Posicionar Recorte
+                                </button>
+                            </div>
+
+                            <div class="mt-2">
+                                <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle px-2 py-1 d-inline-block" id="crop-status-badge">
+                                    ⏳ Clique em "Configurar &amp; Posicionar Recorte" para definir no modal
+                                </span>
+                            </div>
+
+                            <!-- Resumo Somente-Leitura após Registro no Modal -->
+                            <div id="crop-registered-summary" class="mt-3 p-2 bg-light rounded border font-monospace small" style="display: none;">
+                                <div class="row g-2 align-items-center">
+                                    <div class="col-sm-6">
+                                        <span class="text-muted d-block" style="font-size: 0.72rem;">Dimensão Registrada (Largura × Altura):</span>
+                                        <span class="fw-bold text-primary" id="crop-reg-size">640 × 640 px</span>
+                                    </div>
+                                    <div class="col-sm-6">
+                                        <span class="text-muted d-block" style="font-size: 0.72rem;">Posição Inicial Registrada (X, Y):</span>
+                                        <span class="fw-bold text-success" id="crop-reg-pos">X = 0 px, Y = 0 px</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-4">
+                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(2)">
+                        ⬅ Voltar
+                    </button>
+                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                        <button type="button" class="btn btn-sm btn-outline-primary px-3" id="btn-preview-treatment-result" onclick="previewTreatmentResult()">
+                            👁️ Visualizar Resultado
+                        </button>
+                        <button type="button" class="btn btn-sm btn-primary px-3" onclick="goToStep(4)">
+                            Avançar para Lote &amp; Coleta ➔
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Visualização do Resultado Final do Tratamento (sempre abaixo dos botões) -->
+                <div id="treatment-result-box" class="mt-3 p-3 border rounded bg-white" style="display: none;">
+                    <div class="d-flex align-items-center justify-content-between mb-2 flex-wrap gap-2">
+                        <span class="fw-bold small text-dark d-flex align-items-center gap-2">
+                            <span>🖼️</span> Resultado Final do Tratamento
+                        </span>
+                        <div class="d-flex align-items-center gap-1 flex-wrap" id="treatment-result-badges"></div>
+                    </div>
+                    <div class="text-center bg-dark p-2 rounded">
+                        <canvas id="treatment-result-canvas" class="img-fluid rounded border" style="max-height: 400px; max-width: 100%;"></canvas>
+                    </div>
+                    <div class="small text-muted font-monospace mt-2" id="treatment-result-meta"></div>
+                </div>
+            </div>
+
+            <!-- ============================================================== -->
+            <!-- ETAPA 4: Política de Lote, Intervalo, PTZ & Modo Histórico     -->
+            <!-- ============================================================== -->
+            <div class="card-neutral mb-4 p-3" id="step-4-card" style="display: none;">
+                <div class="d-flex align-items-center mb-2">
+                    <span class="step-header-tag">4</span>
                     <span class="fw-bold">Coleta, Posicionamento & Histórico</span>
                 </div>
                 <p class="text-muted small mb-3">
@@ -367,7 +507,7 @@
                 </p>
 
                 <div class="row g-3">
-                    <!-- 1. Modo Temporal: Gravação Histórica vs Ao Vivo (No topo da Etapa 3) -->
+                    <!-- 1. Modo Temporal: Gravação Histórica vs Ao Vivo (No topo da Etapa 4) -->
                     <div class="col-12">
                         <div class="p-3 bg-light rounded border">
                             <label class="form-label fw-bold small text-dark d-flex align-items-center gap-2 mb-2">
@@ -428,24 +568,114 @@
                     <!-- 2. Espaçamento entre Fotos na Gravação / Frequência de Captura -->
                     <div class="col-md-7">
                         <div class="p-3 bg-light rounded border h-100">
-                            <label class="form-label small fw-bold text-dark" id="interval_label">Espaçamento entre Fotos na Gravação (Linha do Tempo):</label>
-                            <div class="input-group">
-                                <input type="number" class="form-control font-monospace" name="interval_seconds" id="interval_seconds" value="600" min="1" required oninput="onIntervalInput()">
-                                <span class="input-group-text small bg-white text-muted">segundos</span>
+                            <input type="hidden" name="interval_seconds" id="interval_seconds" value="600">
+
+                            <!-- Escolha do Modo de Intervalo (Vem primeiro e altera as entradas abaixo) -->
+                            <div class="mb-3">
+                                <label class="form-label small fw-bold text-dark mb-1" id="interval_label">
+                                    Modo de Intervalo entre Fotos:
+                                </label>
+                                <div class="row g-2">
+                                    <div class="col-sm-6">
+                                        <label class="card p-2 border rounded cursor-pointer h-100 border-primary bg-white" id="card-interval-fixed" for="interval_mode_fixed" style="cursor: pointer;">
+                                            <div class="form-check mb-0">
+                                                <input class="form-check-input" type="radio" name="interval_mode" id="interval_mode_fixed" value="fixed" checked onchange="onIntervalModeToggle()">
+                                                <label class="form-check-label small fw-bold text-dark cursor-pointer" for="interval_mode_fixed">
+                                                    ⏱️ Padrão (Segundos Passados)
+                                                </label>
+                                            </div>
+                                            <div class="text-muted mt-1 ps-4" style="font-size: 0.72rem;">
+                                                Coleta a cada X segundos corridos após a captura anterior (ex: 120s → 09:01:15, 09:03:15...).
+                                            </div>
+                                        </label>
+                                    </div>
+                                    <div class="col-sm-6">
+                                        <label class="card p-2 border rounded cursor-pointer h-100 bg-white" id="card-interval-clock" for="interval_mode_clock" style="cursor: pointer;">
+                                            <div class="form-check mb-0">
+                                                <input class="form-check-input" type="radio" name="interval_mode" id="interval_mode_clock" value="clock_aligned" onchange="onIntervalModeToggle()">
+                                                <label class="form-check-label small fw-bold text-dark cursor-pointer" for="interval_mode_clock">
+                                                    🕒 Múltiplos no Relógio (Min &amp; Seg)
+                                                </label>
+                                            </div>
+                                            <div class="text-muted mt-1 ps-4" style="font-size: 0.72rem;">
+                                                Coleta em todas as horas quando minuto e segundo forem múltiplos dos valores definidos.
+                                            </div>
+                                        </label>
+                                    </div>
+                                </div>
                             </div>
-                            <div class="d-flex gap-1 mt-2 flex-wrap">
-                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(60)">1 min (60s)</button>
-                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(300)">5 min (300s)</button>
-                                <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2 small fw-semibold" onclick="setIntervalVal(600)">10 min (600s) • Recomendado</button>
-                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(1800)">30 min (1800s)</button>
-                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(3600)">1 hora (3600s)</button>
+
+                            <!-- Painel A: Entrada Padrão / Normal (em segundos) -->
+                            <div id="panel-interval-fixed">
+                                <label for="interval_seconds_fixed" class="form-label small fw-bold text-dark">
+                                    Segundos Passados entre Fotos:
+                                </label>
+                                <div class="input-group">
+                                    <input type="number" class="form-control font-monospace" id="interval_seconds_fixed" value="600" min="1" oninput="onFixedIntervalInput()">
+                                    <span class="input-group-text small bg-white text-muted">segundos</span>
+                                </div>
+                                <div class="d-flex gap-1 mt-2 flex-wrap">
+                                    <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(60)">1 min (60s)</button>
+                                    <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(300)">5 min (300s)</button>
+                                    <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2 small fw-semibold" onclick="setIntervalVal(600)">10 min (600s) • Recomendado</button>
+                                    <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(1800)">30 min (1800s)</button>
+                                    <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small" onclick="setIntervalVal(3600)">1 hora (3600s)</button>
+                                </div>
+                            </div>
+
+                            <!-- Painel B: Entrada Múltiplos de Minuto e Segundo (1 a 60) -->
+                            <div id="panel-interval-clock" style="display: none;">
+                                <div class="row g-2">
+                                    <div class="col-sm-6">
+                                        <label for="interval_minutes_clock" class="form-label small fw-bold text-dark">
+                                            Múltiplo dos Minutos (1–60):
+                                        </label>
+                                        <div class="input-group input-group-sm">
+                                            <input type="number" class="form-control font-monospace" name="clock_minutes" id="interval_minutes_clock" value="1" min="1" max="60" oninput="onClockMultiplesInput()">
+                                            <span class="input-group-text bg-white text-muted">min</span>
+                                        </div>
+                                        <div class="d-flex gap-1 mt-1 flex-wrap">
+                                            <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockMinutesVal(1)">1</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockMinutesVal(2)">2</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockMinutesVal(5)">5</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockMinutesVal(10)">10</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockMinutesVal(15)">15</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockMinutesVal(30)">30</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockMinutesVal(60)">60</button>
+                                        </div>
+                                        <div class="form-text mt-1" style="font-size: 0.7rem;">
+                                            Ex: <strong>2</strong> coleta nos minutos :00, :02, :04... de toda hora.
+                                        </div>
+                                    </div>
+                                    <div class="col-sm-6">
+                                        <label for="interval_seconds_clock" class="form-label small fw-bold text-dark">
+                                            Múltiplo dos Segundos (1–60):
+                                        </label>
+                                        <div class="input-group input-group-sm">
+                                            <input type="number" class="form-control font-monospace" name="clock_seconds" id="interval_seconds_clock" value="60" min="1" max="60" oninput="onClockMultiplesInput()">
+                                            <span class="input-group-text bg-white text-muted">seg</span>
+                                        </div>
+                                        <div class="d-flex gap-1 mt-1 flex-wrap">
+                                            <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockSecondsVal(60)">60s (1/min • Padrão)</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockSecondsVal(30)">30s</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockSecondsVal(15)">15s</button>
+                                            <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;" onclick="setClockSecondsVal(10)">10s</button>
+                                        </div>
+                                        <div class="form-text mt-1" style="font-size: 0.7rem;">
+                                            Padrão <strong>60</strong> = 1 foto por minuto (no :00s). Ex: <strong>30</strong> = :00s e :30s.
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="small text-primary fw-semibold mt-2 font-monospace" id="clock-minutes-preview">
+                                    🕒 Regra: todo minuto (:00, :01, :02...) no segundo :00 (60 fotos/hora)
+                                </div>
                             </div>
 
                             <!-- Explicação Dinâmica do Download Acelerado -->
                             <div class="alert alert-info py-2 px-3 small border-info-subtle mt-3 mb-0 d-flex align-items-start gap-2" id="interval-hint-box">
                                 <span class="fs-5">⚡</span>
                                 <div id="interval-hint-content">
-                                    <strong>Download Acelerado na Gravação:</strong> O sistema <strong>não espera</strong> esse tempo no mundo real durante a busca no Digifort. Ele avança a gravação rapidamente baixando <strong>1 foto a cada 10 minutos</strong> gravados até alcançar o tempo atual. A espera em tempo real só ocorrerá quando a gravação for concluída e entrar no modo ao vivo contínuo.
+                                    <strong>Download Acelerado na Gravação:</strong> O sistema <strong>não espera</strong> esse tempo no mundo real durante a busca no Digifort. Ele avança a gravação rapidamente baixando <strong>1 foto a cada 10 minutos</strong> gravados até alcançar o tempo atual.
                                 </div>
                             </div>
                         </div>
@@ -470,6 +700,43 @@
                             </div>
                             <div class="small text-muted mt-2 pt-2 border-top">
                                 Assim que 200 fotos forem baixadas, a task é criada e enviada imediatamente ao CVAT com o intervalo de datas no título.
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 3b. Estimativa em Tempo Real de Imagens e Tasks -->
+                    <div class="col-12">
+                        <div class="p-3 bg-white rounded border border-primary-subtle shadow-xs" id="collection-estimate-card">
+                            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                                <span class="small fw-bold text-dark d-flex align-items-center gap-2">
+                                    <span>📊</span> Estimativa da Coleta
+                                </span>
+                                <span class="badge bg-primary-subtle text-primary border border-primary-subtle font-monospace" id="estimate-mode-badge">
+                                    Padrão • Intervalo Fixo
+                                </span>
+                            </div>
+                            <div class="row g-2 align-items-center">
+                                <div class="col-sm-4">
+                                    <div class="p-2 bg-light rounded border text-center">
+                                        <span class="text-muted d-block" style="font-size: 0.72rem;">Imagens Estimadas</span>
+                                        <span class="fw-bold text-primary fs-5 font-monospace" id="estimate-images-count">-</span>
+                                    </div>
+                                </div>
+                                <div class="col-sm-4">
+                                    <div class="p-2 bg-light rounded border text-center">
+                                        <span class="text-muted d-block" style="font-size: 0.72rem;">Tasks Estimadas no CVAT</span>
+                                        <span class="fw-bold text-success fs-5 font-monospace" id="estimate-tasks-count">-</span>
+                                    </div>
+                                </div>
+                                <div class="col-sm-4">
+                                    <div class="p-2 bg-light rounded border">
+                                        <span class="text-muted d-block" style="font-size: 0.72rem;">Primeiros Horários de Coleta</span>
+                                        <span class="fw-semibold text-dark font-monospace d-block text-truncate" style="font-size: 0.78rem;" id="estimate-sample-times" title="">-</span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="text-muted small mt-2 mb-0" id="estimate-detail-note" style="font-size: 0.76rem;">
+                                Informe as datas e o intervalo para calcular a estimativa.
                             </div>
                         </div>
                     </div>
@@ -538,21 +805,21 @@
                 </div>
 
                 <div class="d-flex justify-content-between mt-4">
-                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(2)">
+                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(3)">
                         ⬅ Voltar
                     </button>
-                    <button type="button" class="btn btn-sm btn-primary px-3" onclick="goToStep(4)">
+                    <button type="button" class="btn btn-sm btn-primary px-3" onclick="goToStep(5)">
                         Avançar para Revisão & Ativação ➔
                     </button>
                 </div>
             </div>
 
             <!-- ============================================================== -->
-            <!-- ETAPA 4: Revisão, Nomenclatura das Tasks & Ativação            -->
+            <!-- ETAPA 5: Revisão, Nomenclatura das Tasks & Ativação            -->
             <!-- ============================================================== -->
-            <div class="card-neutral mb-4 p-3" id="step-4-card" style="display: none;">
+            <div class="card-neutral mb-4 p-3" id="step-5-card" style="display: none;">
                 <div class="d-flex align-items-center mb-2">
-                    <span class="step-header-tag">4</span>
+                    <span class="step-header-tag">5</span>
                     <span class="fw-bold">Revisão & Inicialização</span>
                 </div>
                 <p class="text-muted small mb-3">
@@ -622,12 +889,20 @@
                             <span class="text-muted d-block">Modo de Coleta:</span>
                             <span class="fw-bold text-dark" id="summary-mode">-</span>
                         </div>
+                        <div class="col-md-6">
+                            <span class="text-muted d-block">Estimativa de Imagens &amp; Tasks:</span>
+                            <span class="fw-bold text-primary" id="summary-estimate">-</span>
+                        </div>
+                        <div class="col-md-6">
+                            <span class="text-muted d-block">Recorte de Imagem (ROI):</span>
+                            <span class="fw-bold text-dark" id="summary-crop">Desativado (imagem completa)</span>
+                        </div>
                     </div>
                 </div>
 
 
                 <div class="d-flex justify-content-between">
-                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(3)">
+                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(4)">
                         ⬅ Voltar
                     </button>
                     <button type="submit" class="btn btn-primary px-4 d-flex align-items-center gap-2">
@@ -639,6 +914,92 @@
         </form>
     </div>
 </div>
+
+<!-- Modal Interativo para Posicionamento do Recorte (ROI) -->
+<div class="modal fade" id="cropPositionModal" tabindex="-1" aria-labelledby="cropPositionModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header py-2 px-3 bg-light">
+                <div>
+                    <h6 class="modal-title fw-bold mb-0" id="cropPositionModalLabel">
+                        ✂️ Posicionar Área de Recorte na Câmera
+                    </h6>
+                    <span class="text-muted small font-monospace" id="crop-modal-meta">Resolução: -</span>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+            </div>
+            <div class="modal-body p-3">
+                <div class="alert alert-warning py-1 px-2 small mb-2" id="crop-modal-size-warning" style="display: none;"></div>
+                <div class="row g-3 align-items-start">
+                    <div class="col-lg-8 text-center bg-dark rounded p-2">
+                        <div id="crop-stage" style="position: relative; display: inline-block; overflow: hidden; line-height: 0; user-select: none; touch-action: none; cursor: crosshair; max-width: 100%;">
+                            <img id="crop-modal-img" src="" alt="Imagem da Câmera" style="max-width: 100%; max-height: 62vh; display: block; pointer-events: none;">
+                            <div id="crop-box-overlay" style="position: absolute; left: 0; top: 0; width: 100px; height: 100px; border: 2px solid #00e5ff; box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55); cursor: move; box-sizing: border-box;">
+                                <span id="crop-box-label" class="badge bg-info text-dark font-monospace" style="position: absolute; left: 4px; top: 4px; font-size: 0.7rem; pointer-events: none; opacity: 0.92;">
+                                    640×640 (0, 0)
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-lg-4">
+                        <div class="p-2 bg-light rounded border mb-2">
+                            <span class="small fw-bold text-dark d-block mb-1">1. Dimensões do Recorte (Largura × Altura):</span>
+                            <div class="d-flex flex-wrap gap-1 mb-2">
+                                <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2 small fw-semibold crop-preset-btn" data-preset="640x640" onclick="applyModalCropPreset(640, 640, this)">640×640 (YOLO)</button>
+                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small crop-preset-btn" data-preset="1280x1280" onclick="applyModalCropPreset(1280, 1280, this)">1280×1280</button>
+                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small crop-preset-btn" data-preset="1280x720" onclick="applyModalCropPreset(1280, 720, this)">1280×720 (HD)</button>
+                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small crop-preset-btn" data-preset="800x600" onclick="applyModalCropPreset(800, 600, this)">800×600</button>
+                            </div>
+                            <div class="row g-2">
+                                <div class="col-6">
+                                    <label for="modal_crop_width" class="form-label small text-muted mb-0">Largura (px):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_width" value="640" min="16" oninput="onModalDimensionInput()">
+                                </div>
+                                <div class="col-6">
+                                    <label for="modal_crop_height" class="form-label small text-muted mb-0">Altura (px):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_height" value="640" min="16" oninput="onModalDimensionInput()">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="p-2 bg-light rounded border mb-2">
+                            <span class="small fw-bold text-dark d-block mb-1">2. Coordenadas Iniciais (px):</span>
+                            <div class="row g-2 mb-2">
+                                <div class="col-6">
+                                    <label for="modal_crop_x" class="form-label small text-muted mb-0">Início X (esq):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_x" value="0" min="0" oninput="onModalCoordInput()">
+                                </div>
+                                <div class="col-6">
+                                    <label for="modal_crop_y" class="form-label small text-muted mb-0">Início Y (topo):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_y" value="0" min="0" oninput="onModalCoordInput()">
+                                </div>
+                            </div>
+                            <button type="button" class="btn btn-xs btn-outline-secondary w-100 py-1 mb-1" onclick="centerCropBox()">
+                                🎯 Centralizar Quadrado
+                            </button>
+                            <div class="text-muted small" style="font-size: 0.72rem;">
+                                Arraste o quadrado, clique na imagem ou use as setas (<code>Shift</code> = 10px).
+                            </div>
+                        </div>
+
+                        <div class="p-2 bg-light rounded border">
+                            <span class="small fw-bold text-dark d-block mb-1">Preview do Recorte Salvo:</span>
+                            <div class="bg-dark rounded p-1 text-center">
+                                <canvas id="crop-modal-preview-canvas" width="220" height="220" style="max-width: 100%; max-height: 180px; border-radius: 4px;"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer py-2 px-3 bg-light">
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+                <button type="button" class="btn btn-sm btn-primary px-3" id="btn-confirm-crop-pos" onclick="confirmCropPosition()">
+                    ✅ Registrar Recorte
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -646,10 +1007,19 @@
     let currentStep = 1;
     let detectedPresets = [];
     let currentCameraPreset = null;
+    let lastSnapshotUrl = '';
+    let lastSnapshotDataUrl = '';
+    let lastSnapshotWidth = 0;
+    let lastSnapshotHeight = 0;
+    let cropPositionConfirmed = false;
+    let modalCropX = 0;
+    let modalCropY = 0;
+    let savedConfigsList = {{ (saved_configs or [])|tojson|safe }};
+    const INITIAL_LOAD_CONFIG = {{ initial_config|tojson|safe }};
 
     function goToStep(step) {
         currentStep = step;
-        for (let i = 1; i <= 4; i++) {
+        for (let i = 1; i <= 5; i++) {
             const card = document.getElementById(`step-${i}-card`);
             const nav = document.getElementById(`step-nav-${i}`);
             const arrow = document.getElementById(`step-arrow-${i}`);
@@ -1067,6 +1437,14 @@
             resultBox.style.display = 'block';
             if (data.success && data.preview_base64) {
                 previewImg.src = data.preview_base64;
+                lastSnapshotUrl = directUrl;
+                lastSnapshotDataUrl = data.preview_base64;
+                lastSnapshotWidth = data.width || previewImg.naturalWidth || 0;
+                lastSnapshotHeight = data.height || previewImg.naturalHeight || 0;
+                previewImg.onload = () => {
+                    if (!lastSnapshotWidth && previewImg.naturalWidth) lastSnapshotWidth = previewImg.naturalWidth;
+                    if (!lastSnapshotHeight && previewImg.naturalHeight) lastSnapshotHeight = previewImg.naturalHeight;
+                };
                 badge.className = 'badge bg-success-subtle text-success border border-success-subtle px-2 py-1 fw-bold';
                 badge.innerText = '✓ Frame Capturado com Sucesso!';
                 if (protoBadge) protoBadge.innerText = data.protocol || (directUrl.toLowerCase().startsWith('rtsp://') ? 'RTSP' : 'HTTP');
@@ -1186,7 +1564,454 @@
     }
 
     /* ==============================================================
-       ETAPA 3: POSICIONAMENTO PTZ, PRESETS & MODO HISTÓRICO
+       ETAPA 3: TRATAMENTO / RECORTE DE IMAGEM (CROP / ROI INTERATIVO)
+       ============================================================== */
+    function getCropDimensions() {
+        const w = Math.max(16, parseInt(document.getElementById('crop_width')?.value || '640', 10) || 640);
+        const h = Math.max(16, parseInt(document.getElementById('crop_height')?.value || '640', 10) || 640);
+        return { w, h };
+    }
+
+    function getModalCropDimensions() {
+        const w = Math.max(16, parseInt(document.getElementById('modal_crop_width')?.value || '640', 10) || 640);
+        const h = Math.max(16, parseInt(document.getElementById('modal_crop_height')?.value || '640', 10) || 640);
+        return { w, h };
+    }
+
+    function syncModalPresetButtons(w, h) {
+        const key = `${w}x${h}`;
+        document.querySelectorAll('.crop-preset-btn').forEach(b => {
+            const match = b.getAttribute('data-preset') === key;
+            b.classList.toggle('btn-outline-primary', match);
+            b.classList.toggle('fw-semibold', match);
+            b.classList.toggle('btn-outline-secondary', !match);
+        });
+    }
+
+    function updateCropStatusBadge() {
+        const badge = document.getElementById('crop-status-badge');
+        const regBox = document.getElementById('crop-registered-summary');
+        const regSize = document.getElementById('crop-reg-size');
+        const regPos = document.getElementById('crop-reg-pos');
+        const btnOpen = document.getElementById('btn-open-crop-modal');
+        const { w, h } = getCropDimensions();
+        const x = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+        const y = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+
+        if (badge) {
+            if (cropPositionConfirmed) {
+                badge.className = 'badge bg-success-subtle text-success border border-success-subtle px-2 py-1 d-inline-block';
+                badge.innerText = `✅ Recorte registrado: ${w}×${h}px em (X=${x}, Y=${y})`;
+            } else {
+                badge.className = 'badge bg-warning-subtle text-warning-emphasis border border-warning-subtle px-2 py-1 d-inline-block';
+                badge.innerText = '⏳ Clique em "Configurar & Posicionar Recorte" para definir no modal';
+            }
+        }
+        if (regBox) {
+            regBox.style.display = cropPositionConfirmed ? 'block' : 'none';
+        }
+        if (regSize) regSize.innerText = `${w} × ${h} px`;
+        if (regPos) regPos.innerText = `X = ${x} px, Y = ${y} px`;
+        if (btnOpen && !btnOpen.disabled) {
+            btnOpen.innerHTML = cropPositionConfirmed
+                ? '✏️ Alterar Recorte no Modal'
+                : '📐 Configurar &amp; Posicionar Recorte';
+        }
+    }
+
+    function onCropEnabledToggle() {
+        const enabled = document.getElementById('crop_enabled')?.checked;
+        const panel = document.getElementById('crop-config-panel');
+        if (panel) panel.style.display = enabled ? 'block' : 'none';
+        updateCropStatusBadge();
+        updateSummary();
+        if (document.getElementById('treatment-result-box')?.style.display !== 'none') {
+            renderTreatmentResultImage(false);
+        }
+    }
+
+    function applyModalCropPreset(w, h, btn) {
+        const wEl = document.getElementById('modal_crop_width');
+        const hEl = document.getElementById('modal_crop_height');
+        if (wEl) wEl.value = w;
+        if (hEl) hEl.value = h;
+        syncModalPresetButtons(w, h);
+        renderCropModalOverlay();
+    }
+
+    function onModalDimensionInput() {
+        const rawW = parseInt(document.getElementById('modal_crop_width')?.value || '', 10);
+        const rawH = parseInt(document.getElementById('modal_crop_height')?.value || '', 10);
+        if (!isNaN(rawW) && !isNaN(rawH)) {
+            syncModalPresetButtons(rawW, rawH);
+        }
+        renderCropModalOverlay();
+    }
+
+    async function openCropModal() {
+        const directUrl = (document.getElementById('direct_url')?.value || '').trim();
+        if (!directUrl) {
+            if (window.showSystemAlert) window.showSystemAlert('Informe ou selecione o link da câmera na Etapa 2 antes de abrir a imagem.', 'Câmera não informada');
+            return;
+        }
+
+        const btn = document.getElementById('btn-open-crop-modal');
+        if (!lastSnapshotDataUrl || lastSnapshotUrl !== directUrl) {
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '⏳ Capturando imagem da câmera...';
+            }
+            try {
+                await testSnapshot();
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    updateCropStatusBadge();
+                }
+            }
+        }
+
+        if (!lastSnapshotDataUrl || lastSnapshotUrl !== directUrl) {
+            return;
+        }
+
+        const modalImg = document.getElementById('crop-modal-img');
+        if (!modalImg) return;
+
+        // Carrega os valores atualmente registrados para edição no modal
+        const { w, h } = getCropDimensions();
+        const mwEl = document.getElementById('modal_crop_width');
+        const mhEl = document.getElementById('modal_crop_height');
+        if (mwEl) mwEl.value = w;
+        if (mhEl) mhEl.value = h;
+        syncModalPresetButtons(w, h);
+
+        modalCropX = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+        modalCropY = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+
+        modalImg.onload = () => {
+            if (modalImg.naturalWidth > 0) lastSnapshotWidth = modalImg.naturalWidth;
+            if (modalImg.naturalHeight > 0) lastSnapshotHeight = modalImg.naturalHeight;
+            if (!cropPositionConfirmed) {
+                const dims = getModalCropDimensions();
+                modalCropX = Math.max(0, Math.floor((lastSnapshotWidth - dims.w) / 2));
+                modalCropY = Math.max(0, Math.floor((lastSnapshotHeight - dims.h) / 2));
+            }
+            renderCropModalOverlay();
+        };
+        modalImg.src = lastSnapshotDataUrl;
+
+        const modalEl = document.getElementById('cropPositionModal');
+        if (modalEl && window.bootstrap) {
+            const modalInstance = bootstrap.Modal.getOrCreateInstance(modalEl);
+            modalInstance.show();
+        }
+    }
+
+    function clampModalCoords(x, y) {
+        const { w, h } = getModalCropDimensions();
+        const imgW = lastSnapshotWidth || document.getElementById('crop-modal-img')?.naturalWidth || 1920;
+        const imgH = lastSnapshotHeight || document.getElementById('crop-modal-img')?.naturalHeight || 1080;
+        const cropW = Math.min(w, imgW);
+        const cropH = Math.min(h, imgH);
+        const maxX = Math.max(0, imgW - cropW);
+        const maxY = Math.max(0, imgH - cropH);
+        return {
+            x: Math.max(0, Math.min(Math.round(x), maxX)),
+            y: Math.max(0, Math.min(Math.round(y), maxY)),
+            imgW,
+            imgH,
+            cropW,
+            cropH,
+            reqW: w,
+            reqH: h,
+        };
+    }
+
+    function renderCropModalOverlay() {
+        const modalImg = document.getElementById('crop-modal-img');
+        const box = document.getElementById('crop-box-overlay');
+        const label = document.getElementById('crop-box-label');
+        const metaEl = document.getElementById('crop-modal-meta');
+        const warnEl = document.getElementById('crop-modal-size-warning');
+        const inputX = document.getElementById('modal_crop_x');
+        const inputY = document.getElementById('modal_crop_y');
+        if (!modalImg || !box) return;
+
+        const rect = modalImg.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const c = clampModalCoords(modalCropX, modalCropY);
+        modalCropX = c.x;
+        modalCropY = c.y;
+
+        const scaleX = rect.width / c.imgW;
+        const scaleY = rect.height / c.imgH;
+
+        box.style.left = `${c.x * scaleX}px`;
+        box.style.top = `${c.y * scaleY}px`;
+        box.style.width = `${c.cropW * scaleX}px`;
+        box.style.height = `${c.cropH * scaleY}px`;
+
+        if (label) {
+            label.innerText = `${c.cropW}×${c.cropH} (${c.x}, ${c.y})`;
+        }
+        if (metaEl) {
+            metaEl.innerText = `Imagem original: ${c.imgW}×${c.imgH}px • Recorte: ${c.cropW}×${c.cropH}px`;
+        }
+        if (warnEl) {
+            if (c.reqW > c.imgW || c.reqH > c.imgH) {
+                warnEl.style.display = 'block';
+                warnEl.innerText = `⚠️ A dimensão solicitada (${c.reqW}×${c.reqH}) ultrapassa a imagem da câmera (${c.imgW}×${c.imgH}) e será limitada a ${c.cropW}×${c.cropH}px.`;
+            } else {
+                warnEl.style.display = 'none';
+            }
+        }
+        if (inputX) {
+            inputX.max = Math.max(0, c.imgW - c.cropW);
+            inputX.value = c.x;
+        }
+        if (inputY) {
+            inputY.max = Math.max(0, c.imgH - c.cropH);
+            inputY.value = c.y;
+        }
+
+        const canvas = document.getElementById('crop-modal-preview-canvas');
+        if (canvas && modalImg.complete && modalImg.naturalWidth > 0) {
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+                const maxSide = 220;
+                const ratio = Math.min(maxSide / c.cropW, maxSide / c.cropH);
+                canvas.width = Math.max(1, Math.round(c.cropW * ratio));
+                canvas.height = Math.max(1, Math.round(c.cropH * ratio));
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(modalImg, c.x, c.y, c.cropW, c.cropH, 0, 0, canvas.width, canvas.height);
+            }
+        }
+    }
+
+    function onModalCoordInput() {
+        modalCropX = parseInt(document.getElementById('modal_crop_x')?.value || '0', 10) || 0;
+        modalCropY = parseInt(document.getElementById('modal_crop_y')?.value || '0', 10) || 0;
+        renderCropModalOverlay();
+    }
+
+    function centerCropBox() {
+        const { w, h } = getModalCropDimensions();
+        const imgW = lastSnapshotWidth || document.getElementById('crop-modal-img')?.naturalWidth || 1920;
+        const imgH = lastSnapshotHeight || document.getElementById('crop-modal-img')?.naturalHeight || 1080;
+        modalCropX = Math.max(0, Math.floor((imgW - Math.min(w, imgW)) / 2));
+        modalCropY = Math.max(0, Math.floor((imgH - Math.min(h, imgH)) / 2));
+        renderCropModalOverlay();
+    }
+
+    function confirmCropPosition() {
+        const rawW = parseInt(document.getElementById('modal_crop_width')?.value || '', 10);
+        const rawH = parseInt(document.getElementById('modal_crop_height')?.value || '', 10);
+        if (isNaN(rawW) || rawW < 16 || isNaN(rawH) || rawH < 16) {
+            if (window.showSystemAlert) window.showSystemAlert('Informe largura e altura mínimas de 16px para o recorte.', 'Dimensão Inválida');
+            return;
+        }
+
+        const c = clampModalCoords(modalCropX, modalCropY);
+        const wEl = document.getElementById('crop_width');
+        const hEl = document.getElementById('crop_height');
+        const inputX = document.getElementById('crop_x');
+        const inputY = document.getElementById('crop_y');
+        if (wEl) wEl.value = c.cropW;
+        if (hEl) hEl.value = c.cropH;
+        if (inputX) inputX.value = c.x;
+        if (inputY) inputY.value = c.y;
+        cropPositionConfirmed = true;
+        updateCropStatusBadge();
+        updateSummary();
+        if (document.getElementById('treatment-result-box')?.style.display !== 'none') {
+            renderTreatmentResultImage(false);
+        }
+
+        const modalEl = document.getElementById('cropPositionModal');
+        if (modalEl && window.bootstrap) {
+            const modalInstance = bootstrap.Modal.getInstance(modalEl);
+            if (modalInstance) modalInstance.hide();
+        }
+    }
+
+    function initCropModalInteractions() {
+        const stage = document.getElementById('crop-stage');
+        const box = document.getElementById('crop-box-overlay');
+        const modalImg = document.getElementById('crop-modal-img');
+        const modalEl = document.getElementById('cropPositionModal');
+        if (!stage || !box || !modalImg || !modalEl) return;
+
+        let dragging = false;
+        let startClientX = 0;
+        let startClientY = 0;
+        let startCropX = 0;
+        let startCropY = 0;
+
+        box.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragging = true;
+            startClientX = e.clientX;
+            startClientY = e.clientY;
+            startCropX = modalCropX;
+            startCropY = modalCropY;
+            if (box.setPointerCapture) box.setPointerCapture(e.pointerId);
+        });
+
+        box.addEventListener('pointermove', (e) => {
+            if (!dragging) return;
+            const rect = modalImg.getBoundingClientRect();
+            const imgW = lastSnapshotWidth || modalImg.naturalWidth || 1920;
+            const imgH = lastSnapshotHeight || modalImg.naturalHeight || 1080;
+            if (rect.width <= 0 || rect.height <= 0) return;
+
+            const dxPx = (e.clientX - startClientX) * (imgW / rect.width);
+            const dyPx = (e.clientY - startClientY) * (imgH / rect.height);
+            modalCropX = startCropX + dxPx;
+            modalCropY = startCropY + dyPx;
+            renderCropModalOverlay();
+        });
+
+        const stopDrag = (e) => {
+            if (!dragging) return;
+            dragging = false;
+            if (box.releasePointerCapture) {
+                try { box.releasePointerCapture(e.pointerId); } catch (_) {}
+            }
+        };
+        box.addEventListener('pointerup', stopDrag);
+        box.addEventListener('pointercancel', stopDrag);
+
+        stage.addEventListener('pointerdown', (e) => {
+            if (e.target === box) return;
+            const rect = modalImg.getBoundingClientRect();
+            const imgW = lastSnapshotWidth || modalImg.naturalWidth || 1920;
+            const imgH = lastSnapshotHeight || modalImg.naturalHeight || 1080;
+            if (rect.width <= 0 || rect.height <= 0) return;
+            const { w, h } = getModalCropDimensions();
+            const clickX = (e.clientX - rect.left) * (imgW / rect.width);
+            const clickY = (e.clientY - rect.top) * (imgH / rect.height);
+            modalCropX = clickX - (w / 2);
+            modalCropY = clickY - (h / 2);
+            renderCropModalOverlay();
+        });
+
+        modalEl.addEventListener('shown.bs.modal', () => {
+            renderCropModalOverlay();
+        });
+
+        modalEl.addEventListener('keydown', (e) => {
+            if (e.target && e.target.tagName === 'INPUT') return;
+            const step = e.shiftKey ? 10 : 1;
+            if (e.key === 'ArrowLeft') { modalCropX -= step; }
+            else if (e.key === 'ArrowRight') { modalCropX += step; }
+            else if (e.key === 'ArrowUp') { modalCropY -= step; }
+            else if (e.key === 'ArrowDown') { modalCropY += step; }
+            else return;
+            e.preventDefault();
+            renderCropModalOverlay();
+        });
+
+        window.addEventListener('resize', () => {
+            if (modalEl.classList.contains('show')) {
+                renderCropModalOverlay();
+            }
+        });
+    }
+
+    function renderTreatmentResultImage(scrollIntoView = true) {
+        const resultBox = document.getElementById('treatment-result-box');
+        const canvas = document.getElementById('treatment-result-canvas');
+        const badgesEl = document.getElementById('treatment-result-badges');
+        const metaEl = document.getElementById('treatment-result-meta');
+        if (!resultBox || !canvas || !lastSnapshotDataUrl) return;
+
+        const img = new Image();
+        img.onload = () => {
+            const imgW = img.naturalWidth || lastSnapshotWidth || 1920;
+            const imgH = img.naturalHeight || lastSnapshotHeight || 1080;
+
+            const cropEnabled = !!document.getElementById('crop_enabled')?.checked;
+            let sx = 0;
+            let sy = 0;
+            let sw = imgW;
+            let sh = imgH;
+            const badges = [`<span class="badge bg-secondary-subtle text-secondary border">Original: ${imgW}×${imgH}px</span>`];
+
+            if (cropEnabled && cropPositionConfirmed) {
+                const { w, h } = getCropDimensions();
+                const reqX = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+                const reqY = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+                sw = Math.min(w, imgW);
+                sh = Math.min(h, imgH);
+                sx = Math.max(0, Math.min(reqX, imgW - sw));
+                sy = Math.max(0, Math.min(reqY, imgH - sh));
+                badges.push(`<span class="badge bg-primary-subtle text-primary border border-primary-subtle">✂️ Recorte: ${sw}×${sh}px (X=${sx}, Y=${sy})</span>`);
+            } else if (cropEnabled && !cropPositionConfirmed) {
+                badges.push(`<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">⚠️ Recorte ativado (aguardando registro no modal)</span>`);
+            } else {
+                badges.push(`<span class="badge bg-light text-muted border">Sem alterações ativas (imagem original)</span>`);
+            }
+
+            canvas.width = sw;
+            canvas.height = sh;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+                ctx.clearRect(0, 0, sw, sh);
+                ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+                // Futuros procedimentos (ex: escala de cinza / grayscale) serão aplicados aqui sobre o canvas
+            }
+
+            badges.push(`<span class="badge bg-success-subtle text-success border border-success-subtle">Saída Final: ${sw}×${sh}px</span>`);
+            if (badgesEl) badgesEl.innerHTML = badges.join('');
+            if (metaEl) {
+                metaEl.innerText = cropEnabled && cropPositionConfirmed
+                    ? `Pré-visualização exata da imagem que será salva no disco (${sw}×${sh}px recortada em X=${sx}, Y=${sy}).`
+                    : `Pré-visualização da imagem original da câmera (${sw}×${sh}px) sem modificações aplicadas.`;
+            }
+
+            resultBox.style.display = 'block';
+            if (scrollIntoView) {
+                resultBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+        };
+        img.src = lastSnapshotDataUrl;
+    }
+
+    async function previewTreatmentResult() {
+        const directUrl = (document.getElementById('direct_url')?.value || '').trim();
+        if (!directUrl) {
+            if (window.showSystemAlert) window.showSystemAlert('Informe ou selecione o link da câmera na Etapa 2 antes de visualizar o resultado.', 'Câmera não informada');
+            return;
+        }
+
+        const btn = document.getElementById('btn-preview-treatment-result');
+        if (!lastSnapshotDataUrl || lastSnapshotUrl !== directUrl) {
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '⏳ Capturando imagem...';
+            }
+            try {
+                await testSnapshot();
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = '👁️ Visualizar Resultado';
+                }
+            }
+        }
+
+        if (!lastSnapshotDataUrl || lastSnapshotUrl !== directUrl) {
+            return;
+        }
+
+        renderTreatmentResultImage(true);
+    }
+
+    /* ==============================================================
+       ETAPA 4: POSICIONAMENTO PTZ, PRESETS & MODO HISTÓRICO
        ============================================================== */
     function formatIntervalText(seconds) {
         const s = parseInt(seconds, 10);
@@ -1203,10 +2028,26 @@
     }
 
     function setIntervalVal(val) {
-        const input = document.getElementById('interval_seconds');
+        const input = document.getElementById('interval_seconds_fixed');
         if (input) {
             input.value = val;
-            onIntervalInput();
+            onFixedIntervalInput();
+        }
+    }
+
+    function setClockMinutesVal(mins) {
+        const input = document.getElementById('interval_minutes_clock');
+        if (input) {
+            input.value = mins;
+            onClockMultiplesInput();
+        }
+    }
+
+    function setClockSecondsVal(secs) {
+        const input = document.getElementById('interval_seconds_clock');
+        if (input) {
+            input.value = secs;
+            onClockMultiplesInput();
         }
     }
 
@@ -1218,22 +2059,337 @@
         }
     }
 
-    function onIntervalInput() {
+    function getClockMultiples() {
+        const rawMins = parseInt(document.getElementById('interval_minutes_clock')?.value || '1', 10);
+        const rawSecs = parseInt(document.getElementById('interval_seconds_clock')?.value || '60', 10);
+        const mStep = isNaN(rawMins) ? 1 : Math.min(60, Math.max(1, rawMins));
+        const sStep = isNaN(rawSecs) ? 60 : Math.min(60, Math.max(1, rawSecs));
+        return { mStep, sStep };
+    }
+
+    function getValidClockMarks(step) {
+        const marks = [];
+        for (let i = 0; i < 60; i += 1) {
+            if (i % step === 0) marks.push(i);
+        }
+        return marks;
+    }
+
+    function syncEffectiveIntervalSeconds() {
+        const hiddenInterval = document.getElementById('interval_seconds');
+        const isClock = getSelectedIntervalMode() === 'clock_aligned';
+        if (isClock) {
+            const { mStep, sStep } = getClockMultiples();
+            const perHour = getValidClockMarks(mStep).length * getValidClockMarks(sStep).length;
+            const avgIntervalSec = Math.max(1, Math.round(3600 / Math.max(1, perHour)));
+            if (hiddenInterval) hiddenInterval.value = String(avgIntervalSec);
+            updateClockMultiplesPreview(mStep, sStep);
+        } else {
+            const rawSec = parseInt(document.getElementById('interval_seconds_fixed')?.value || '600', 10);
+            const validSec = isNaN(rawSec) || rawSec < 1 ? 1 : rawSec;
+            if (hiddenInterval) hiddenInterval.value = String(validSec);
+        }
+    }
+
+    function updateClockMultiplesPreview(mStep, sStep) {
+        const el = document.getElementById('clock-minutes-preview');
+        if (!el) return;
+        const minMarks = getValidClockMarks(mStep);
+        const secMarks = getValidClockMarks(sStep);
+        const perHour = minMarks.length * secMarks.length;
+
+        const fmtMarks = (arr) => {
+            const formatted = arr.slice(0, 4).map((v) => ':' + String(v).padStart(2, '0'));
+            return arr.length > 4 ? `${formatted.join(', ')}...` : formatted.join(', ');
+        };
+
+        const minDesc = mStep === 1 ? 'todo minuto (:00, :01...)' : `minutos múltiplos de ${mStep} (${fmtMarks(minMarks)})`;
+        const secDesc = sStep === 60 ? 'no segundo :00' : `nos segundos múltiplos de ${sStep} (${fmtMarks(secMarks)})`;
+        el.innerText = `🕒 Regra: ${minDesc} ${secDesc} • ${perHour} foto${perHour === 1 ? '' : 's'}/hora`;
+    }
+
+    function onFixedIntervalInput() {
+        syncEffectiveIntervalSeconds();
         updateIntervalHint();
         updateSummary();
+    }
+
+    function onClockMultiplesInput() {
+        syncEffectiveIntervalSeconds();
+        updateIntervalHint();
+        updateSummary();
+    }
+
+    function onIntervalModeToggle() {
+        const isClock = document.getElementById('interval_mode_clock')?.checked;
+        const cardFixed = document.getElementById('card-interval-fixed');
+        const cardClock = document.getElementById('card-interval-clock');
+        const panelFixed = document.getElementById('panel-interval-fixed');
+        const panelClock = document.getElementById('panel-interval-clock');
+
+        if (cardFixed) cardFixed.classList.toggle('border-primary', !isClock);
+        if (cardClock) cardClock.classList.toggle('border-primary', isClock);
+        if (panelFixed) panelFixed.style.display = isClock ? 'none' : 'block';
+        if (panelClock) panelClock.style.display = isClock ? 'block' : 'none';
+
+        syncEffectiveIntervalSeconds();
+        updateIntervalHint();
+        updateSummary();
+    }
+
+    function getSelectedIntervalMode() {
+        return document.getElementById('interval_mode_clock')?.checked ? 'clock_aligned' : 'fixed';
+    }
+
+    function alignTimestampToClockMs(tsMs, intervalSeconds, inclusive = true, mStepOverride = null, sStepOverride = null) {
+        const defaults = getClockMultiples();
+        const mStep = mStepOverride || defaults.mStep;
+        const sStep = sStepOverride || defaults.sStep;
+        const validMins = getValidClockMarks(mStep);
+        const validSecs = getValidClockMarks(sStep);
+
+        const dt = new Date(tsMs);
+        const hourBase = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), dt.getHours(), 0, 0, 0);
+        const eps = 1;
+
+        for (const m of validMins) {
+            if (m < dt.getMinutes()) continue;
+            for (const s of validSecs) {
+                const candMs = new Date(
+                    hourBase.getFullYear(),
+                    hourBase.getMonth(),
+                    hourBase.getDate(),
+                    hourBase.getHours(),
+                    m,
+                    s,
+                    0
+                ).getTime();
+                if ((inclusive && candMs >= tsMs - eps) || (!inclusive && candMs > tsMs + eps)) {
+                    return candMs;
+                }
+            }
+        }
+        return new Date(
+            hourBase.getFullYear(),
+            hourBase.getMonth(),
+            hourBase.getDate(),
+            hourBase.getHours() + 1,
+            0,
+            0,
+            0
+        ).getTime();
+    }
+
+    function advanceCaptureCursorMs(currentMs, intervalSeconds, intervalMode) {
+        const stepMs = Math.max(parseFloat(intervalSeconds) || 1, 1) * 1000;
+        if (intervalMode === 'clock_aligned') {
+            return alignTimestampToClockMs(currentMs, intervalSeconds, false);
+        }
+        return currentMs + stepMs;
+    }
+
+    function estimateCaptureCountJs(startMs, endMs, intervalSeconds, intervalMode) {
+        const stepMs = Math.max(parseFloat(intervalSeconds) || 1, 1) * 1000;
+        if (endMs <= startMs) return { count: 0, firstMs: null };
+
+        if (intervalMode !== 'clock_aligned') {
+            return {
+                count: Math.ceil((endMs - startMs) / stepMs),
+                firstMs: startMs,
+            };
+        }
+
+        const { mStep, sStep } = getClockMultiples();
+        const validMins = getValidClockMarks(mStep);
+        const validSecs = getValidClockMarks(sStep);
+        const perHour = validMins.length * validSecs.length;
+        const firstMs = alignTimestampToClockMs(startMs, intervalSeconds, true, mStep, sStep);
+
+        const startDt = new Date(startMs);
+        const endDt = new Date(endMs);
+        const startHour = new Date(startDt.getFullYear(), startDt.getMonth(), startDt.getDate(), startDt.getHours(), 0, 0, 0);
+        const endHour = new Date(endDt.getFullYear(), endDt.getMonth(), endDt.getDate(), endDt.getHours(), 0, 0, 0);
+
+        const countInHour = (hourBase, lowMs, highMs) => {
+            let cnt = 0;
+            for (const m of validMins) {
+                for (const s of validSecs) {
+                    const cand = new Date(
+                        hourBase.getFullYear(),
+                        hourBase.getMonth(),
+                        hourBase.getDate(),
+                        hourBase.getHours(),
+                        m,
+                        s,
+                        0
+                    ).getTime();
+                    if (cand >= lowMs - 1 && cand < highMs - 1) {
+                        cnt += 1;
+                    }
+                }
+            }
+            return cnt;
+        };
+
+        if (startHour.getTime() === endHour.getTime()) {
+            return { count: countInHour(startHour, startMs, endMs), firstMs };
+        }
+
+        const nextHour = new Date(startHour.getFullYear(), startHour.getMonth(), startHour.getDate(), startHour.getHours() + 1, 0, 0, 0);
+        const firstHourCount = countInHour(startHour, startMs, nextHour.getTime());
+        const fullHours = Math.max(0, Math.round((endHour.getTime() - nextHour.getTime()) / 3600000));
+        const lastHourCount = countInHour(endHour, endHour.getTime(), endMs);
+        return {
+            count: firstHourCount + (fullHours * perHour) + lastHourCount,
+            firstMs,
+        };
+    }
+
+    function updateCollectionEstimate() {
+        const isHistory = document.getElementById('capture_mode_history')?.checked;
+        const startVal = document.getElementById('start_date')?.value;
+        const endVal = document.getElementById('end_date')?.value;
+        const intervalSec = Math.max(parseFloat(document.getElementById('interval_seconds')?.value || '600') || 600, 1);
+        const batchSize = Math.max(parseInt(document.getElementById('images_per_task')?.value || '200', 10) || 200, 1);
+        const intervalMode = getSelectedIntervalMode();
+        const { mStep, sStep } = getClockMultiples();
+
+        const badgeEl = document.getElementById('estimate-mode-badge');
+        const imgCountEl = document.getElementById('estimate-images-count');
+        const taskCountEl = document.getElementById('estimate-tasks-count');
+        const samplesEl = document.getElementById('estimate-sample-times');
+        const detailEl = document.getElementById('estimate-detail-note');
+        const summaryEstimateEl = document.getElementById('summary-estimate');
+
+        if (badgeEl) {
+            badgeEl.innerText = intervalMode === 'clock_aligned'
+                ? `Múltiplos • Min /${mStep} • Seg ${sStep === 60 ? ':00' : '/' + sStep}`
+                : `Padrão • A cada ${intervalSec}s`;
+        }
+
+        const fmtShortTime = (ms) => {
+            const d = new Date(ms);
+            const pad = (n) => String(n).padStart(2, '0');
+            return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        };
+
+        const buildSamplesText = (firstMs, maxLimitMs = null) => {
+            const times = [];
+            let cur = firstMs;
+            for (let i = 0; i < 3; i++) {
+                if (maxLimitMs !== null && cur >= maxLimitMs) break;
+                times.push(fmtShortTime(cur));
+                cur = advanceCaptureCursorMs(cur, intervalSec, intervalMode);
+            }
+            return times.length > 0 ? `${times.join(' → ')} ...` : 'Nenhum horário no período';
+        };
+
+        const fmtNum = (n) => Number(n).toLocaleString('pt-BR');
+
+        if (isHistory) {
+            if (!startVal) {
+                if (imgCountEl) imgCountEl.innerText = '-';
+                if (taskCountEl) taskCountEl.innerText = '-';
+                if (samplesEl) samplesEl.innerText = '-';
+                if (detailEl) detailEl.innerText = 'Informe a Data e Hora de Início para calcular a estimativa.';
+                if (summaryEstimateEl) summaryEstimateEl.innerText = '-';
+                return;
+            }
+
+            const startMs = new Date(startVal).getTime();
+            const hasExplicitEnd = Boolean(endVal);
+            const endMs = hasExplicitEnd ? new Date(endVal).getTime() : Date.now();
+
+            if (isNaN(startMs) || isNaN(endMs) || endMs <= startMs) {
+                if (imgCountEl) imgCountEl.innerText = '0 imagens';
+                if (taskCountEl) taskCountEl.innerText = '0 tasks';
+                if (samplesEl) samplesEl.innerText = 'Período inválido ou vazio';
+                if (detailEl) detailEl.innerText = 'A Data Final deve ser posterior à Data de Início.';
+                if (summaryEstimateEl) summaryEstimateEl.innerText = '0 imagens';
+                return;
+            }
+
+            const { count, firstMs } = estimateCaptureCountJs(startMs, endMs, intervalSec, intervalMode);
+            const fullTasks = Math.floor(count / batchSize);
+            const remainder = count % batchSize;
+            const totalTasks = Math.ceil(count / batchSize);
+
+            const samplesText = firstMs !== null ? buildSamplesText(firstMs, endMs) : '-';
+            const imgLabel = `~${fmtNum(count)} ${count === 1 ? 'imagem' : 'imagens'}`;
+            const taskLabel = count === 0
+                ? '0 tasks'
+                : (remainder > 0
+                    ? `~${fmtNum(fullTasks)} completa${fullTasks === 1 ? '' : 's'} (+${fmtNum(remainder)} fotos)`
+                    : `~${fmtNum(totalTasks)} task${totalTasks === 1 ? '' : 's'}`);
+
+            if (imgCountEl) imgCountEl.innerText = imgLabel;
+            if (taskCountEl) taskCountEl.innerText = taskLabel;
+            if (samplesEl) {
+                samplesEl.innerText = samplesText;
+                samplesEl.title = samplesText;
+            }
+            if (detailEl) {
+                detailEl.innerText = hasExplicitEnd
+                    ? `Estimativa para o período fechado considerando gravação contínua (lacunas sem gravação no Digifort são puladas automaticamente).`
+                    : `Estimativa acumulada do histórico até o momento atual; depois o worker segue ao vivo continuamente.`;
+            }
+            if (summaryEstimateEl) {
+                summaryEstimateEl.innerText = hasExplicitEnd
+                    ? `${imgLabel} (${taskLabel})`
+                    : `${imgLabel} até agora + ao vivo (${taskLabel})`;
+            }
+        } else {
+            const perHour = intervalMode === 'clock_aligned'
+                ? (getValidClockMarks(mStep).length * getValidClockMarks(sStep).length)
+                : (3600 / intervalSec);
+            const perDay = perHour * 24;
+            const firstLiveMs = intervalMode === 'clock_aligned'
+                ? alignTimestampToClockMs(Date.now(), intervalSec, true)
+                : Date.now();
+            const samplesText = buildSamplesText(firstLiveMs);
+            const avgInterval = intervalMode === 'clock_aligned' ? (3600 / Math.max(1, perHour)) : intervalSec;
+            const timePerTaskSec = batchSize * avgInterval;
+            const timePerTaskStr = formatIntervalText(Math.round(timePerTaskSec));
+
+            const imgLabel = `${perDay >= 10 ? fmtNum(Math.round(perDay)) : perDay.toFixed(1)} fotos/dia`;
+            const taskLabel = `1 task a cada ${timePerTaskStr}`;
+
+            if (imgCountEl) imgCountEl.innerText = imgLabel;
+            if (taskCountEl) taskCountEl.innerText = taskLabel;
+            if (samplesEl) {
+                samplesEl.innerText = samplesText;
+                samplesEl.title = samplesText;
+            }
+            if (detailEl) {
+                detailEl.innerText = `Taxa estimada em tempo real: ~${perHour >= 10 ? fmtNum(Math.round(perHour)) : perHour.toFixed(1)} fotos/hora (${batchSize} fotos por task).`;
+            }
+            if (summaryEstimateEl) {
+                summaryEstimateEl.innerText = `${imgLabel} • ${taskLabel}`;
+            }
+        }
     }
 
     function updateIntervalHint() {
         const interval = document.getElementById('interval_seconds')?.value || '600';
         const isHistory = document.getElementById('capture_mode_history')?.checked;
+        const isClock = getSelectedIntervalMode() === 'clock_aligned';
         const hintContent = document.getElementById('interval-hint-content');
         const formatted = formatIntervalText(interval);
 
         if (hintContent) {
-            if (isHistory) {
-                hintContent.innerHTML = `<strong>Download Acelerado na Gravação:</strong> O sistema <strong>não espera</strong> esse tempo no mundo real durante a busca no Digifort. Ele avança a gravação rapidamente baixando <strong>1 foto a cada ${formatted}</strong> gravados até alcançar o tempo atual. A espera em tempo real só ocorrerá quando a gravação for concluída e entrar no modo ao vivo contínuo.`;
+            if (isClock) {
+                const { mStep, sStep } = getClockMultiples();
+                const secDesc = sStep === 60 ? 'no segundo <strong>:00</strong> (1 por minuto)' : `nos segundos múltiplos de <strong>${sStep}</strong>`;
+                const actionDesc = isHistory
+                    ? 'avança a gravação rapidamente pegando fotos em todas as horas nos'
+                    : 'aguarda no relógio e coleta em todas as horas nos';
+                hintContent.innerHTML = `<strong>Modo Múltiplos no Relógio:</strong> O sistema ${actionDesc} minutos múltiplos de <strong>${mStep}</strong> e ${secDesc}.`;
             } else {
-                hintContent.innerHTML = `<strong>Captura em Tempo Real:</strong> No modo ao vivo contínuo, o sistema aguarda <strong>${formatted}</strong> no relógio entre cada foto capturada antes de montar o lote para o CVAT.`;
+                if (isHistory) {
+                    hintContent.innerHTML = `<strong>Modo Padrão (Segundos Passados):</strong> O sistema não espera no mundo real; ele avança a gravação coletando <strong>1 foto a cada ${formatted}</strong> (${interval}s corridos) até alcançar o presente.`;
+                } else {
+                    hintContent.innerHTML = `<strong>Modo Padrão (Segundos Passados):</strong> No modo ao vivo, o sistema aguarda exatamente <strong>${formatted}</strong> (${interval}s corridos) após cada foto antes de capturar a próxima.`;
+                }
             }
         }
     }
@@ -1318,8 +2474,8 @@
         }
         if (lblInterval) {
             lblInterval.innerText = isHistory
-                ? 'Espaçamento entre Fotos na Gravação (Linha do Tempo):'
-                : 'Intervalo entre Fotos em Tempo Real (Segundos):';
+                ? 'Modo de Intervalo na Gravação (Linha do Tempo):'
+                : 'Modo de Intervalo em Tempo Real:';
         }
 
         if (isHistory) {
@@ -1509,14 +2665,40 @@
         if (elCam) elCam.innerText = autoCam;
         if (elHost) elHost.innerText = maskUrlCredentials(url);
         if (elRules) {
-            if (isHistory) {
-                elRules.innerText = `Avanço na gravação: 1 foto a cada ${intervalFormatted} • Lote: ${batch} fotos • ${remove ? 'Auto-remover' : 'Manter locais'}`;
+            if (getSelectedIntervalMode() === 'clock_aligned') {
+                const { mStep, sStep } = getClockMultiples();
+                const secDesc = sStep === 60 ? ':00s' : `múltiplos de ${sStep}s`;
+                elRules.innerText = `Múltiplos no relógio (min /${mStep}, seg ${secDesc}) • Lote: ${batch} fotos • ${remove ? 'Auto-remover' : 'Manter locais'}`;
+            } else if (isHistory) {
+                elRules.innerText = `Avanço na gravação: 1 foto a cada ${intervalFormatted} (${interval}s corridos) • Lote: ${batch} fotos • ${remove ? 'Auto-remover' : 'Manter locais'}`;
             } else {
-                elRules.innerText = `Foto a cada ${intervalFormatted} em tempo real • Lote: ${batch} fotos • ${remove ? 'Auto-remover' : 'Manter locais'}`;
+                elRules.innerText = `Foto a cada ${intervalFormatted} (${interval}s corridos) em tempo real • Lote: ${batch} fotos • ${remove ? 'Auto-remover' : 'Manter locais'}`;
             }
         }
         if (elPtz) elPtz.innerText = ptzText;
         if (elMode) elMode.innerText = modeText;
+
+        const elCrop = document.getElementById('summary-crop');
+        if (elCrop) {
+            const cropEnabled = document.getElementById('crop_enabled')?.checked;
+            if (cropEnabled) {
+                if (cropPositionConfirmed) {
+                    const { w, h } = getCropDimensions();
+                    const cx = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+                    const cy = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+                    elCrop.innerText = `${w}×${h}px a partir de (X=${cx}, Y=${cy})`;
+                    elCrop.className = 'fw-bold text-primary';
+                } else {
+                    elCrop.innerText = 'Ativado (aguardando configuração no modal)';
+                    elCrop.className = 'fw-bold text-warning-emphasis';
+                }
+            } else {
+                elCrop.innerText = 'Desativado (imagem completa)';
+                elCrop.className = 'fw-bold text-dark';
+            }
+        }
+
+        updateCollectionEstimate();
     }
 
     function validateForm() {
@@ -1546,22 +2728,420 @@
             return false;
         }
 
+        if (document.getElementById('crop_enabled')?.checked) {
+            const cw = parseInt(document.getElementById('crop_width')?.value || '', 10);
+            const ch = parseInt(document.getElementById('crop_height')?.value || '', 10);
+            if (!cropPositionConfirmed || isNaN(cw) || cw < 16 || isNaN(ch) || ch < 16) {
+                goToStep(3);
+                if (window.showSystemAlert) window.showSystemAlert('Clique em "Configurar & Posicionar Recorte" no Passo 3 (Tratamento) para definir as dimensões e registrar a posição no modal.', 'Recorte Não Registrado');
+                return false;
+            }
+        }
+
         const isHistory = document.getElementById('capture_mode_history')?.checked;
         const startVal = document.getElementById('start_date')?.value;
+        const endVal = document.getElementById('end_date')?.value;
         if (isHistory && !startVal) {
-            goToStep(3);
+            goToStep(4);
             if (window.showSystemAlert) window.showSystemAlert('No modo de gravações históricas, informe a Data e Hora de Início.', 'Data Inicial Ausente');
             return false;
         }
+        if (isHistory && startVal && endVal && new Date(endVal).getTime() <= new Date(startVal).getTime()) {
+            goToStep(4);
+            if (window.showSystemAlert) window.showSystemAlert('A Data e Hora Final deve ser posterior à Data e Hora de Início.', 'Período Inválido');
+            return false;
+        }
+
+        if (getSelectedIntervalMode() === 'clock_aligned') {
+            const minsVal = parseInt(document.getElementById('interval_minutes_clock')?.value || '', 10);
+            const secsVal = parseInt(document.getElementById('interval_seconds_clock')?.value || '', 10);
+            if (isNaN(minsVal) || minsVal < 1 || minsVal > 60) {
+                goToStep(4);
+                if (window.showSystemAlert) window.showSystemAlert('No modo Múltiplos no Relógio, informe o múltiplo dos minutos entre 1 e 60.', 'Minuto Inválido');
+                return false;
+            }
+            if (isNaN(secsVal) || secsVal < 1 || secsVal > 60) {
+                goToStep(4);
+                if (window.showSystemAlert) window.showSystemAlert('No modo Múltiplos no Relógio, informe o múltiplo dos segundos entre 1 e 60 (padrão 60).', 'Segundo Inválido');
+                return false;
+            }
+        } else {
+            const secVal = parseInt(document.getElementById('interval_seconds_fixed')?.value || '', 10);
+            if (isNaN(secVal) || secVal < 1) {
+                goToStep(4);
+                if (window.showSystemAlert) window.showSystemAlert('Informe um tempo em segundos maior ou igual a 1.', 'Intervalo Inválido');
+                return false;
+            }
+        }
+        syncEffectiveIntervalSeconds();
+        syncSavedConfigMeta();
 
         return true;
     }
 
+    /* ==============================================================
+       GERENCIAMENTO DE CONFIGURAÇÕES SALVAS (ETAPAS 1 A 4)
+       ============================================================== */
+    function findSavedConfigById(id) {
+        return (savedConfigsList || []).find(item => item.id === id) || null;
+    }
+
+    function syncSavedConfigMeta() {
+        const select = document.getElementById('saved_configs_select');
+        const nameInput = document.getElementById('saved_config_name_input');
+        const hiddenId = document.getElementById('form_saved_config_id');
+        const hiddenName = document.getElementById('form_saved_config_name');
+        const badge = document.getElementById('saved-config-status-badge');
+        const btnSave = document.getElementById('btn-save-config-profile');
+        const btnSaveAsNew = document.getElementById('btn-save-config-as-new');
+        const btnDel = document.getElementById('btn-delete-saved-config');
+
+        const activeId = (select?.value || '').trim();
+        const activeCfg = findSavedConfigById(activeId);
+
+        if (hiddenId) hiddenId.value = activeId;
+        if (hiddenName) hiddenName.value = (nameInput?.value || '').trim();
+        if (btnDel) btnDel.disabled = !activeCfg;
+        if (btnSaveAsNew) btnSaveAsNew.style.display = activeCfg ? 'inline-block' : 'none';
+        if (btnSave && !btnSave.disabled) {
+            btnSave.innerText = activeCfg ? '💾 Salvar Alterações' : '💾 Salvar Config';
+        }
+        if (badge) {
+            if (activeCfg) {
+                badge.className = 'badge bg-primary-subtle text-primary border border-primary-subtle';
+                badge.innerText = `Editando: ${activeCfg.profile_name || activeCfg.camera_name}`;
+            } else {
+                badge.className = 'badge bg-white text-secondary border';
+                badge.innerText = 'Nova configuração';
+            }
+        }
+    }
+
+    function refreshSavedConfigsDropdown(selectedId = '') {
+        const select = document.getElementById('saved_configs_select');
+        if (!select) return;
+        select.innerHTML = '<option value="">-- Nova configuração do zero --</option>';
+        (savedConfigsList || []).forEach(cfg => {
+            const opt = document.createElement('option');
+            opt.value = cfg.id;
+            opt.text = `⚙️ ${cfg.profile_name || cfg.camera_name || cfg.id}`;
+            if (selectedId && cfg.id === selectedId) opt.selected = true;
+            select.appendChild(opt);
+        });
+        syncSavedConfigMeta();
+    }
+
+    function onSavedConfigSelected(configId) {
+        const cfg = findSavedConfigById(configId);
+        if (!cfg) {
+            const nameInput = document.getElementById('saved_config_name_input');
+            if (nameInput) nameInput.value = '';
+            syncSavedConfigMeta();
+            return;
+        }
+        applySavedConfig(cfg, true);
+    }
+
+    function applySavedConfig(cfg, isStoredProfile = true) {
+        if (!cfg) return;
+
+        // 0. Metadados do perfil salvo
+        const select = document.getElementById('saved_configs_select');
+        const nameInput = document.getElementById('saved_config_name_input');
+        const matched = (isStoredProfile && cfg.id && findSavedConfigById(cfg.id)) ? cfg.id : '';
+        if (select) select.value = matched;
+        if (nameInput) nameInput.value = cfg.profile_name || (cfg.camera_name && cfg.cvat_project_name ? `${cfg.camera_name} • ${cfg.cvat_project_name}` : '');
+        syncSavedConfigMeta();
+
+        // 1. Etapa 1: Destino CVAT
+        const projSelect = document.getElementById('cvat_project_id');
+        let existingMatched = false;
+        if (projSelect && cfg.cvat_project_id !== null && cfg.cvat_project_id !== undefined) {
+            const targetVal = String(cfg.cvat_project_id);
+            for (const opt of projSelect.options) {
+                if (opt.value === targetVal) {
+                    existingMatched = true;
+                    break;
+                }
+            }
+        }
+        if (existingMatched) {
+            const rExist = document.getElementById('proj_mode_existing');
+            if (rExist) rExist.checked = true;
+            projSelect.value = String(cfg.cvat_project_id);
+            onProjectModeToggle();
+            onExistingProjectSelected();
+            const prefixEl = document.getElementById('input_task_prefix');
+            if (prefixEl) prefixEl.value = cfg.task_prefix || '';
+        } else {
+            const rNew = document.getElementById('proj_mode_new');
+            const rExist = document.getElementById('proj_mode_existing');
+            if (cfg.project_mode === 'new' || (!cfg.cvat_project_id && cfg.cvat_project_name)) {
+                if (rNew) rNew.checked = true;
+                const newNameEl = document.getElementById('new_project_name');
+                const newOrgEl = document.getElementById('new_project_org');
+                const newPrefEl = document.getElementById('new_task_prefix');
+                if (newNameEl) newNameEl.value = cfg.cvat_project_name || '';
+                if (newOrgEl && cfg.cvat_organization !== undefined) newOrgEl.value = cfg.cvat_organization || '';
+                if (newPrefEl) newPrefEl.value = cfg.task_prefix || '';
+                onProjectModeToggle();
+                onNewProjectInput();
+            } else if (rExist) {
+                rExist.checked = true;
+                onProjectModeToggle();
+                const prefixEl = document.getElementById('input_task_prefix');
+                if (prefixEl) prefixEl.value = cfg.task_prefix || '';
+            }
+        }
+
+        // 2. Etapa 2: Conexão da Câmera
+        const rCamNew = document.getElementById('cam_mode_new');
+        if (rCamNew) rCamNew.checked = true;
+        onCameraModeToggle();
+        const urlEl = document.getElementById('direct_url');
+        if (urlEl) urlEl.value = cfg.snapshot_url || cfg.direct_url || '';
+        const camNameEl = document.getElementById('camera_name');
+        if (camNameEl) camNameEl.value = cfg.camera_name || '';
+        const ptzFields = {
+            form_ptz_pan: cfg.ptz_pan,
+            form_ptz_tilt: cfg.ptz_tilt,
+            form_ptz_zoom: cfg.ptz_zoom,
+            form_ptz_preset: cfg.ptz_preset,
+        };
+        Object.entries(ptzFields).forEach(([id, val]) => {
+            const el = document.getElementById(id);
+            if (el) el.value = (val !== null && val !== undefined) ? val : '';
+        });
+        lastSnapshotDataUrl = '';
+        lastSnapshotUrl = '';
+        onDirectUrlInput();
+
+        // 3. Etapa 3: Tratamento / Recorte (ROI)
+        const cropChk = document.getElementById('crop_enabled');
+        const hasCrop = !!(cfg.crop_enabled && cfg.crop_width && cfg.crop_height);
+        if (cropChk) cropChk.checked = hasCrop;
+        if (hasCrop) {
+            const cw = document.getElementById('crop_width');
+            const ch = document.getElementById('crop_height');
+            const cx = document.getElementById('crop_x');
+            const cy = document.getElementById('crop_y');
+            if (cw) cw.value = cfg.crop_width;
+            if (ch) ch.value = cfg.crop_height;
+            if (cx) cx.value = cfg.crop_x ?? 0;
+            if (cy) cy.value = cfg.crop_y ?? 0;
+            cropPositionConfirmed = true;
+        } else {
+            cropPositionConfirmed = false;
+        }
+        onCropEnabledToggle();
+
+        // 4. Etapa 4: Lote, Intervalo, Datas & PTZ
+        const isHist = cfg.capture_mode === 'history';
+        const rHist = document.getElementById('capture_mode_history');
+        const rLive = document.getElementById('capture_mode_live');
+        if (rHist) rHist.checked = isHist;
+        if (rLive) rLive.checked = !isHist;
+        onCaptureModeToggle();
+
+        const startEl = document.getElementById('start_date');
+        const endEl = document.getElementById('end_date');
+        if (startEl) startEl.value = cfg.start_date ? String(cfg.start_date).slice(0, 16) : '';
+        if (endEl) endEl.value = cfg.end_date ? String(cfg.end_date).slice(0, 16) : '';
+
+        const isClock = cfg.interval_mode === 'clock_aligned';
+        const rFixed = document.getElementById('interval_mode_fixed');
+        const rClock = document.getElementById('interval_mode_clock');
+        if (rFixed) rFixed.checked = !isClock;
+        if (rClock) rClock.checked = isClock;
+
+        const ivSec = Math.max(1, parseInt(cfg.interval_seconds || 600, 10) || 600);
+        const ivFixedEl = document.getElementById('interval_seconds_fixed');
+        const ivHiddenEl = document.getElementById('interval_seconds');
+        const clkMinEl = document.getElementById('interval_minutes_clock');
+        const clkSecEl = document.getElementById('interval_seconds_clock');
+        if (ivFixedEl) ivFixedEl.value = ivSec;
+        if (ivHiddenEl) ivHiddenEl.value = ivSec;
+        if (clkMinEl) clkMinEl.value = cfg.clock_minutes || 1;
+        if (clkSecEl) clkSecEl.value = cfg.clock_seconds || 60;
+        onIntervalModeToggle();
+
+        const batchEl = document.getElementById('images_per_task');
+        if (batchEl) batchEl.value = cfg.images_per_task || 200;
+        const autoRemEl = document.getElementById('auto_remove');
+        if (autoRemEl) autoRemEl.checked = (cfg.auto_remove !== false);
+
+        const isPresets = cfg.ptz_mode === 'presets';
+        const rPtzAny = document.getElementById('ptz_mode_any');
+        const rPtzPre = document.getElementById('ptz_mode_presets');
+        if (rPtzAny) rPtzAny.checked = !isPresets;
+        if (rPtzPre) rPtzPre.checked = isPresets;
+        const manualPreEl = document.getElementById('manual_presets_input');
+        const presetsArr = Array.isArray(cfg.selected_presets) ? cfg.selected_presets.map(Number).filter(n => !isNaN(n)) : [];
+        if (manualPreEl) manualPreEl.value = presetsArr.join(', ');
+        document.querySelectorAll('.preset-chk').forEach(chk => {
+            chk.checked = presetsArr.includes(parseInt(chk.value, 10));
+        });
+        onPtzModeToggle();
+
+        updateSummary();
+    }
+
+    function collectCurrentWizardConfig(asNew = false) {
+        syncEffectiveIntervalSeconds();
+        const isExisting = !!document.getElementById('proj_mode_existing')?.checked;
+        const projSelect = document.getElementById('cvat_project_id');
+        const url = (document.getElementById('direct_url')?.value || '').trim();
+        const autoCam = resolveAutoCameraName();
+        const customPrefix = isExisting
+            ? (document.getElementById('input_task_prefix')?.value || '').trim()
+            : (document.getElementById('new_task_prefix')?.value || '').trim();
+
+        let projId = null;
+        let projName = (document.getElementById('form_cvat_project_name')?.value || '').trim();
+        let projOrg = (document.getElementById('form_cvat_organization')?.value || '').trim();
+        if (isExisting && projSelect && projSelect.value) {
+            projId = parseInt(projSelect.value, 10);
+            const opt = projSelect.options[projSelect.selectedIndex];
+            projName = opt.getAttribute('data-name') || projName;
+            projOrg = opt.getAttribute('data-org') || projOrg;
+        } else if (!isExisting) {
+            projName = (document.getElementById('new_project_name')?.value || '').trim() || projName;
+            projOrg = (document.getElementById('new_project_org')?.value || '').trim();
+        }
+
+        const presetSet = new Set();
+        document.querySelectorAll('.preset-chk:checked').forEach(chk => {
+            const n = parseInt(chk.value, 10);
+            if (!isNaN(n)) presetSet.add(n);
+        });
+        const manualRaw = (document.getElementById('manual_presets_input')?.value || '');
+        manualRaw.split(',').forEach(part => {
+            const n = parseInt(part.trim(), 10);
+            if (!isNaN(n)) presetSet.add(n);
+        });
+
+        const cropEnabled = !!document.getElementById('crop_enabled')?.checked;
+        const activeId = asNew ? null : ((document.getElementById('saved_configs_select')?.value || '').trim() || null);
+        const profileName = (document.getElementById('saved_config_name_input')?.value || '').trim() || null;
+
+        return {
+            id: activeId,
+            profile_name: profileName,
+            project_mode: isExisting ? 'existing' : 'new',
+            cvat_project_id: projId,
+            cvat_project_name: projName,
+            cvat_organization: projOrg,
+            task_prefix: customPrefix,
+            camera_name: autoCam,
+            source_type: document.getElementById('form_source_type')?.value || 'digifort',
+            direct_url: url,
+            snapshot_url: url,
+            digifort_host: document.getElementById('form_digifort_host')?.value || '',
+            use_rtsp: document.getElementById('form_use_rtsp')?.value === 'true',
+            ptz_pan: document.getElementById('form_ptz_pan')?.value || null,
+            ptz_tilt: document.getElementById('form_ptz_tilt')?.value || null,
+            ptz_zoom: document.getElementById('form_ptz_zoom')?.value || null,
+            ptz_preset: document.getElementById('form_ptz_preset')?.value || null,
+            crop_enabled: cropEnabled,
+            crop_width: cropEnabled ? parseInt(document.getElementById('crop_width')?.value || '640', 10) : null,
+            crop_height: cropEnabled ? parseInt(document.getElementById('crop_height')?.value || '640', 10) : null,
+            crop_x: cropEnabled ? parseInt(document.getElementById('crop_x')?.value || '0', 10) : null,
+            crop_y: cropEnabled ? parseInt(document.getElementById('crop_y')?.value || '0', 10) : null,
+            capture_mode: document.getElementById('capture_mode_history')?.checked ? 'history' : 'live',
+            start_date: document.getElementById('start_date')?.value || null,
+            end_date: document.getElementById('end_date')?.value || null,
+            interval_seconds: parseFloat(document.getElementById('interval_seconds')?.value || '600') || 600,
+            interval_mode: getSelectedIntervalMode(),
+            clock_minutes: parseInt(document.getElementById('interval_minutes_clock')?.value || '1', 10) || 1,
+            clock_seconds: parseInt(document.getElementById('interval_seconds_clock')?.value || '60', 10) || 60,
+            images_per_task: parseInt(document.getElementById('images_per_task')?.value || '200', 10) || 200,
+            auto_remove: !!document.getElementById('auto_remove')?.checked,
+            ptz_mode: document.getElementById('ptz_mode_presets')?.checked ? 'presets' : 'any',
+            selected_presets: Array.from(presetSet),
+        };
+    }
+
+    async function saveCurrentConfigProfile(asNew = false) {
+        const payload = collectCurrentWizardConfig(asNew);
+        if (!payload.direct_url && !payload.cvat_project_name) {
+            if (window.showSystemAlert) window.showSystemAlert('Informe ao menos o projeto CVAT ou o link da câmera antes de salvar a configuração.', 'Configuração Incompleta');
+            return;
+        }
+        const btn = document.getElementById(asNew ? 'btn-save-config-as-new' : 'btn-save-config-profile');
+        const oldText = btn ? btn.innerText : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerText = '⏳ Salvando...';
+        }
+        try {
+            const resp = await fetch('/acquisition/saved-configs', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.success) {
+                throw new Error(data.detail || 'Não foi possível salvar a configuração.');
+            }
+            savedConfigsList = data.configs || [];
+            const saved = data.config;
+            refreshSavedConfigsDropdown(saved?.id || '');
+            const nameInput = document.getElementById('saved_config_name_input');
+            if (nameInput && saved?.profile_name) nameInput.value = saved.profile_name;
+            syncSavedConfigMeta();
+            const badge = document.getElementById('saved-config-status-badge');
+            if (badge && saved) {
+                badge.className = 'badge bg-success-subtle text-success border border-success-subtle';
+                badge.innerText = `✅ Salvo: ${saved.profile_name}`;
+            }
+        } catch (err) {
+            if (window.showSystemAlert) window.showSystemAlert(`Erro ao salvar configuração: ${err.message}`, 'Erro');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerText = oldText;
+                syncSavedConfigMeta();
+            }
+        }
+    }
+
+    async function deleteSelectedSavedConfig() {
+        const select = document.getElementById('saved_configs_select');
+        const id = (select?.value || '').trim();
+        if (!id) return;
+        const cfg = findSavedConfigById(id);
+        const label = cfg ? cfg.profile_name : id;
+        const proceed = window.confirmSystemAction
+            ? await window.confirmSystemAction(`Excluir a configuração salva "${label}"?`, 'Confirmar Exclusão', 'Excluir')
+            : confirm(`Excluir a configuração salva "${label}"?`);
+        if (!proceed) return;
+
+        try {
+            const resp = await fetch(`/acquisition/saved-configs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            const data = await resp.json();
+            if (resp.ok && data.success) {
+                savedConfigsList = data.configs || [];
+                const nameInput = document.getElementById('saved_config_name_input');
+                if (nameInput) nameInput.value = '';
+                refreshSavedConfigsDropdown('');
+            }
+        } catch (err) {
+            if (window.showSystemAlert) window.showSystemAlert(`Erro ao excluir configuração: ${err.message}`, 'Erro');
+        }
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
+        initCropModalInteractions();
         onDirectUrlInput();
         onProjectModeToggle();
         onCameraModeToggle();
+        onCropEnabledToggle();
         onCaptureModeToggle();
+        onIntervalModeToggle();
+        syncSavedConfigMeta();
+        if (INITIAL_LOAD_CONFIG) {
+            applySavedConfig(INITIAL_LOAD_CONFIG, true);
+        }
     });
 </script>
 {% endblock %}

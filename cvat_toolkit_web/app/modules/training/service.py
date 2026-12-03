@@ -8,12 +8,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from app.core.acquisition_manager import (
+    format_saved_camera_item,
+    get_saved_acquisition_configs,
+    get_saved_camera_urls,
+)
 from app.core.config import APP_ROOT, DATA_DIR, MODELS_DIR
 from app.core.cvat import get_cvat_client, get_project_labels, list_projects
 from app.core.events import sse_manager
 from app.frameworks import TRAINERS
 from app.frameworks.yolo.annotations import analyze_annotations, shapes_from
-from app.frameworks.yolo.dataset import collect_task_items, select_stratified
+from app.frameworks.yolo.dataset import (
+    collect_task_items,
+    get_cached_frame_bytes,
+    render_crop_preview_image,
+    select_stratified,
+)
 from app.modules.training.schemas import StartTrainRequest
 
 logger = logging.getLogger("cvat_toolkit.training")
@@ -159,6 +169,27 @@ def execute_training_job_sync(job: Any, queue_mgr: Any) -> None:
             now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
             run_dataset_dir = DATA_DIR / f"dataset_{now_str}"
 
+            crop_cfg: Optional[Dict[str, Any]] = None
+            if (
+                req.crop_enabled
+                and req.crop_width is not None
+                and req.crop_height is not None
+                and int(req.crop_width) > 0
+                and int(req.crop_height) > 0
+            ):
+                crop_cfg = {
+                    "crop_enabled": True,
+                    "crop_x": max(0, int(req.crop_x or 0)),
+                    "crop_y": max(0, int(req.crop_y or 0)),
+                    "crop_width": max(1, int(req.crop_width)),
+                    "crop_height": max(1, int(req.crop_height)),
+                }
+                queue_mgr.append_log(
+                    job.id,
+                    f"✂️ Tratamento ativo no treino: recorte {crop_cfg['crop_width']}×{crop_cfg['crop_height']}px "
+                    f"em (X={crop_cfg['crop_x']}, Y={crop_cfg['crop_y']}) — imagens originais preservadas.",
+                )
+
             queue_mgr.update_job_progress(job.id, 35.0, f"Gravando dataset YOLO em {run_dataset_dir.name}...")
             queue_mgr.append_log(job.id, f"Formatando e gravando dataset YOLO em {run_dataset_dir.name}...")
 
@@ -169,6 +200,7 @@ def execute_training_job_sync(job: Any, queue_mgr: Any) -> None:
                 output_dir=run_dataset_dir,
                 seed=42,
                 include_empty=req.train_all_images,
+                crop_cfg=crop_cfg,
             )
 
             # Prepara pasta de saída do modelo
@@ -179,18 +211,60 @@ def execute_training_job_sync(job: Any, queue_mgr: Any) -> None:
             run_output_dir = mode_dir / f"run_{next_run_num:03d}"
             run_output_dir.mkdir(parents=True, exist_ok=True)
 
+            counts_info = dataset_info.get("counts") or {}
+            treatment_info = counts_info.get("treatment")
+            if crop_cfg and treatment_info:
+                treatment_info = {
+                    **treatment_info,
+                    "annotations_before": counts_info.get("annotations_before", 0),
+                    "annotations_kept": counts_info.get("annotations_kept", 0),
+                    "reference_source": req.treatment_reference_source or "cvat",
+                    "roi_preview_file": "roi_preview.jpg",
+                }
+                try:
+                    preview_bytes = render_crop_preview_image(items[0]["image_bytes"], treatment_info)
+                    (run_output_dir / "roi_preview.jpg").write_bytes(preview_bytes)
+                    (run_output_dir / "roi_config.json").write_text(
+                        json.dumps(treatment_info, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    queue_mgr.append_log(
+                        job.id,
+                        f"🖼️ Posicionamento e imagem de visualização salvos junto ao modelo (roi_preview.jpg / roi_config.json). "
+                        f"Anotações mantidas: {treatment_info['annotations_kept']}/{treatment_info['annotations_before']}.",
+                    )
+                except Exception as exc:
+                    logger.warning(f"Falha ao salvar roi_preview.jpg junto ao modelo: {exc}")
+
+            native_wh = counts_info.get("image_size_px")
+            effective_imgsz = req.image_size
+            use_rect = False
+            if req.use_native_resolution:
+                raw_max_side = int(counts_info.get("max_side") or req.image_size)
+                effective_imgsz = max(64, ((raw_max_side + 31) // 32) * 32)
+                use_rect = True
+                wh_label = f"{native_wh[0]}×{native_wh[1]}px" if native_wh else f"lado máx {raw_max_side}px"
+                queue_mgr.append_log(
+                    job.id,
+                    f"📐 Resolução normal da imagem ativada: {wh_label} → imgsz={effective_imgsz} (rect=True, proporção preservada).",
+                )
+
             metadata = {
                 "project": {"id": int(project.id), "name": project.name},
                 "project_name": project.name,
                 "project_id": int(project.id),
                 "task_ids": req.task_ids,
                 "label_ids": project_labels,
-                "images_count": len(items),
-                "images_selected": len(items),
+                "images_count": counts_info.get("selected", len(items)),
+                "images_selected": counts_info.get("selected", len(items)),
                 "model_name": req.model_name,
                 "train_all_images": req.train_all_images,
                 "dataset_dir": str(run_dataset_dir),
                 "derived_boxes_from_polygons": req.derive_polygons,
+                "treatment": treatment_info or {"crop_enabled": False},
+                "use_native_resolution": req.use_native_resolution,
+                "native_image_size": native_wh,
+                "rect": use_rect,
             }
 
             def on_log_event(event: Dict[str, Any]) -> None:
@@ -221,13 +295,14 @@ def execute_training_job_sync(job: Any, queue_mgr: Any) -> None:
                 mode=req.mode,
                 epochs=req.epochs,
                 batch=req.batch,
-                image_size=req.image_size,
+                image_size=effective_imgsz,
                 device=req.device,
                 output_dir=run_output_dir,
                 metadata=metadata,
                 weights=req.custom_weights,
                 model_name=req.model_name,
                 log_callback=on_log_event,
+                rect=use_rect,
             )
 
             current_train_status["checkpoint"] = str(checkpoint)
@@ -377,6 +452,14 @@ def list_trained_models_service() -> List[Dict[str, Any]]:
 
             dropdown_label = " ".join(label_parts)
 
+            roi_preview_file = run_dir / "roi_preview.jpg"
+            treatment = metadata.get("treatment") or {}
+            if not treatment and (run_dir / "roi_config.json").is_file():
+                try:
+                    treatment = json.loads((run_dir / "roi_config.json").read_text(encoding="utf-8"))
+                except Exception:
+                    treatment = {}
+
             models_list.append({
                 "id": f"{mode}/{run_name}",
                 "mode": mode,
@@ -404,6 +487,8 @@ def list_trained_models_service() -> List[Dict[str, Any]]:
                 "dropdown_label": dropdown_label,
                 "task_ids": metadata.get("task_ids", []),
                 "labels": label_names,
+                "treatment": treatment,
+                "roi_preview_url": f"/model_files/{mode}/{run_name}/roi_preview.jpg" if roi_preview_file.is_file() else None,
             })
 
     models_list.sort(key=lambda m: m["trained_at"], reverse=True)
@@ -620,6 +705,14 @@ def get_model_details_service(mode: str, run_name: str) -> Optional[Dict[str, An
     project_name = project_info.get("name", f"Projeto #{project_info.get('id', '-')}" if project_info.get("id") else "Manual/Importado")
     label_names = list(metadata.get("label_ids", {}).values()) if metadata.get("label_ids") else []
 
+    roi_preview_file = run_dir / "roi_preview.jpg"
+    treatment = metadata.get("treatment") or {}
+    if not treatment and (run_dir / "roi_config.json").is_file():
+        try:
+            treatment = json.loads((run_dir / "roi_config.json").read_text(encoding="utf-8"))
+        except Exception:
+            treatment = {}
+
     return {
         "mode": safe_mode,
         "mode_label": "Detecção" if safe_mode == "detection" else ("Segmentação" if safe_mode == "segmentation" else safe_mode.capitalize()),
@@ -650,14 +743,120 @@ def get_model_details_service(mode: str, run_name: str) -> Optional[Dict[str, An
         "folder_files": folder_files,
         "csv_rows": csv_rows,
         "csv_columns": list(csv_rows[0].keys()) if csv_rows else [],
+        "treatment": treatment,
+        "roi_preview_url": f"/model_files/{safe_mode}/{safe_run}/roi_preview.jpg" if roi_preview_file.is_file() else None,
     }
+
+
+def list_project_camera_sources_service(project_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Lista câmeras cadastradas na Aquisição (perfis salvos e URLs recentes), priorizando o projeto atual."""
+    sources: List[Dict[str, Any]] = []
+    seen_urls = set()
+
+    saved_configs = get_saved_acquisition_configs()
+    for cfg in saved_configs:
+        url = (cfg.get("direct_url") or cfg.get("snapshot_url") or "").strip()
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        cfg_proj_id = cfg.get("cvat_project_id")
+        is_same_project = project_id is not None and str(cfg_proj_id) == str(project_id)
+        cam_name = cfg.get("camera_name") or "Câmera"
+        profile_name = cfg.get("profile_name") or cam_name
+        prefix = "⭐ " if is_same_project else "📷 "
+        sources.append({
+            "id": f"profile:{cfg.get('id', cam_name)}",
+            "label": f"{prefix}{profile_name} ({cam_name})",
+            "url": url,
+            "camera_name": cam_name,
+            "project_id": cfg_proj_id,
+            "is_same_project": is_same_project,
+            "crop_enabled": bool(cfg.get("crop_enabled")),
+            "crop_x": cfg.get("crop_x"),
+            "crop_y": cfg.get("crop_y"),
+            "crop_width": cfg.get("crop_width"),
+            "crop_height": cfg.get("crop_height"),
+        })
+
+    for raw_url in get_saved_camera_urls():
+        if not raw_url or raw_url in seen_urls:
+            continue
+        seen_urls.add(raw_url)
+        item = format_saved_camera_item(raw_url)
+        cam_name = item.get("name") or "Câmera"
+        sources.append({
+            "id": f"url:{cam_name}",
+            "label": f"📷 {item.get('label') or cam_name}",
+            "url": raw_url,
+            "camera_name": cam_name,
+            "project_id": None,
+            "is_same_project": False,
+            "crop_enabled": False,
+        })
+
+    sources.sort(key=lambda s: (0 if s.get("is_same_project") else 1, s["label"].lower()))
+    return sources
+
+
+def get_training_sample_frame_service(
+    project_id: int,
+    task_ids: List[int],
+    task_id: Optional[int] = None,
+    frame_index: int = 0,
+) -> Dict[str, Any]:
+    """Captura um frame original de exemplo diretamente de uma tarefa selecionada do CVAT."""
+    import base64
+    import io
+    from PIL import Image
+
+    if not task_ids and task_id is None:
+        return {"success": False, "error": "Nenhuma tarefa selecionada para capturar exemplo."}
+
+    with get_cvat_client() as client:
+        project = client.projects.retrieve(project_id)
+        target_id = int(task_id) if task_id is not None else int(task_ids[0])
+        tasks = [t for t in project.get_tasks() if int(t.id) == target_id]
+        if not tasks:
+            return {"success": False, "error": f"Tarefa #{target_id} não encontrada no projeto #{project_id}."}
+        task = tasks[0]
+        meta = task.get_meta()
+        size = int(getattr(meta, "size", 0) if not isinstance(meta, dict) else meta.get("size", 0))
+        deleted = set(
+            (getattr(meta, "deleted_frames", None) if not isinstance(meta, dict) else meta.get("deleted_frames")) or []
+        )
+        active_frames = [f for f in range(size) if f not in deleted]
+        if not active_frames:
+            return {"success": False, "error": f"A tarefa #{target_id} não possui frames ativos."}
+
+        safe_pos = max(0, frame_index) % len(active_frames)
+        actual_frame = active_frames[safe_pos]
+        raw_bytes = get_cached_frame_bytes(task, actual_frame)
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            rgb = img.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=92)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        return {
+            "success": True,
+            "image_base64": f"data:image/jpeg;base64,{b64}",
+            "width": width,
+            "height": height,
+            "task_id": target_id,
+            "task_name": task.name,
+            "frame_index": safe_pos,
+            "actual_frame": actual_frame,
+            "total_frames": len(active_frames),
+        }
 
 
 def start_training_job(req: StartTrainRequest) -> Any:
     """Insere o treinamento na fila única global e retorna o job criado."""
     from app.core.job_queue import job_queue
 
-    title = f"Treinamento YOLO: Projeto #{req.project_id} ({req.model_name})"
+    crop_tag = f" • Recorte {req.crop_width}x{req.crop_height}" if req.crop_enabled and req.crop_width and req.crop_height else ""
+    title = f"Treinamento YOLO: Projeto #{req.project_id} ({req.model_name}{crop_tag})"
     job = job_queue.enqueue(
         job_type="training",
         title=title,

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -11,14 +13,15 @@ import threading
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from cvat_sdk import make_client
 from cvat_sdk.core.proxies.tasks import ResourceType
+from PIL import Image
 
 from app.core.config import APP_ROOT, DATA_DIR, Settings
 
@@ -27,6 +30,8 @@ logger = logging.getLogger("cvat_toolkit.acquisition")
 WORKERS_FILE = DATA_DIR / "acquisition_workers.json"
 CAMERAS_DATA_DIR = DATA_DIR / "cameras"
 CAMERA_URLS_HISTORY_FILE = DATA_DIR / "camera_urls_history.json"
+ACQUISITION_CONFIGS_FILE = DATA_DIR / "acquisition_configs.json"
+_SAVED_CONFIGS_LOCK = threading.RLock()
 DEFAULT_RETRY_INTERVAL = 13.0
 STAMP_FORMAT = "%Y-%m-%d_%H-%M-%S"
 DEFAULT_SEED_URL = "rtsp://ax12813:ims@2024@10.247.72.55/Interface/Cameras/Media?Camera=VO2C01"
@@ -82,6 +87,222 @@ def delete_camera_url(url: str) -> bool:
         except Exception as exc:
             logger.error(f"Erro ao excluir URL do histórico: {exc}")
     return False
+
+
+def _read_saved_acquisition_configs_unlocked() -> List[Dict[str, Any]]:
+    if not ACQUISITION_CONFIGS_FILE.is_file():
+        return []
+    try:
+        data = json.loads(ACQUISITION_CONFIGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict) and item.get("id")]
+    except Exception as exc:
+        logger.error(f"Erro ao ler configurações salvas de aquisição: {exc}")
+    return []
+
+
+def _write_saved_acquisition_configs_unlocked(items: List[Dict[str, Any]]) -> None:
+    ACQUISITION_CONFIGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ACQUISITION_CONFIGS_FILE.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(ACQUISITION_CONFIGS_FILE)
+
+
+def get_saved_acquisition_configs() -> List[Dict[str, Any]]:
+    """Retorna todas as configurações completas de aquisição salvas (mais recentes primeiro)."""
+    with _SAVED_CONFIGS_LOCK:
+        return _read_saved_acquisition_configs_unlocked()
+
+
+def get_saved_acquisition_config(config_id: str) -> Optional[Dict[str, Any]]:
+    """Busca uma configuração salva pelo ID."""
+    target = (config_id or "").strip()
+    if not target:
+        return None
+    for item in get_saved_acquisition_configs():
+        if item.get("id") == target:
+            return item
+    return None
+
+
+def _default_profile_name(entry: Dict[str, Any]) -> str:
+    cam = (entry.get("camera_name") or "Câmera").strip()
+    proj = (entry.get("cvat_project_name") or "").strip()
+    prefix = (entry.get("task_prefix") or "").strip()
+    base = f"{cam} • {proj}" if proj else cam
+    if prefix and prefix != proj and prefix != cam:
+        base = f"{base} [{prefix}]"
+    if entry.get("crop_enabled") and entry.get("crop_width") and entry.get("crop_height"):
+        base = f"{base} ({entry['crop_width']}x{entry['crop_height']})"
+    return base
+
+
+def _normalize_saved_config_entry(
+    payload: Dict[str, Any],
+    profile_id: Optional[str] = None,
+    profile_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    import uuid
+
+    cam_name = str(payload.get("camera_name") or "").strip()
+    if not cam_name:
+        cam_name = extract_camera_name_from_url(str(payload.get("snapshot_url") or payload.get("direct_url") or "")) or "camera_01"
+
+    snap_url = str(payload.get("snapshot_url") or payload.get("direct_url") or "").strip()
+    cvat_proj_id = payload.get("cvat_project_id")
+    if isinstance(cvat_proj_id, str) and cvat_proj_id.isdigit():
+        cvat_proj_id = int(cvat_proj_id)
+    elif not isinstance(cvat_proj_id, int):
+        cvat_proj_id = None
+
+    proj_mode = str(payload.get("project_mode") or "").strip().lower()
+    if proj_mode not in {"existing", "new"}:
+        proj_mode = "existing" if cvat_proj_id is not None else "new"
+
+    selected_presets: List[int] = []
+    for val in payload.get("selected_presets") or []:
+        try:
+            selected_presets.append(int(val))
+        except Exception:
+            pass
+
+    crop_enabled = bool(payload.get("crop_enabled"))
+    crop_w = int(payload["crop_width"]) if payload.get("crop_width") not in (None, "") else None
+    crop_h = int(payload["crop_height"]) if payload.get("crop_height") not in (None, "") else None
+    crop_x = int(payload["crop_x"]) if payload.get("crop_x") not in (None, "") else None
+    crop_y = int(payload["crop_y"]) if payload.get("crop_y") not in (None, "") else None
+    if not crop_enabled:
+        crop_x = crop_y = crop_w = crop_h = None
+
+    model_filter_enabled = bool(payload.get("model_filter_enabled", False))
+    filter_model_checkpoint = str(payload.get("filter_model_checkpoint") or "").strip() if model_filter_enabled else ""
+    filter_labels: List[str] = []
+    if model_filter_enabled:
+        seen_lbls = set()
+        for lbl in payload.get("filter_labels") or []:
+            clean_lbl = str(lbl).strip()
+            if clean_lbl and clean_lbl.casefold() not in seen_lbls:
+                seen_lbls.add(clean_lbl.casefold())
+                filter_labels.append(clean_lbl)
+    try:
+        filter_confidence = max(0.01, min(1.0, float(payload.get("filter_confidence") or 0.50)))
+    except Exception:
+        filter_confidence = 0.50
+
+    entry: Dict[str, Any] = {
+        "id": (profile_id or "").strip() or f"cfg_{uuid.uuid4().hex[:8]}",
+        "profile_name": "",
+        "updated_at": datetime.now().isoformat(),
+        # Etapa 1: Destino CVAT
+        "project_mode": proj_mode,
+        "cvat_project_id": cvat_proj_id,
+        "cvat_project_name": str(payload.get("cvat_project_name") or "").strip(),
+        "cvat_organization": str(payload.get("cvat_organization") or "").strip(),
+        "task_prefix": str(payload.get("task_prefix") or "").strip(),
+        # Etapa 2: Conexão Câmera
+        "camera_name": cam_name,
+        "source_type": str(payload.get("source_type") or ("rtsp" if snap_url.lower().startswith("rtsp://") else "digifort")),
+        "digifort_host": str(payload.get("digifort_host") or "").strip(),
+        "digifort_port": int(payload.get("digifort_port") or 8601),
+        "snapshot_url": snap_url,
+        "use_rtsp": bool(payload.get("use_rtsp")) or snap_url.lower().startswith("rtsp://"),
+        "ptz_pan": payload.get("ptz_pan"),
+        "ptz_tilt": payload.get("ptz_tilt"),
+        "ptz_zoom": payload.get("ptz_zoom"),
+        "ptz_preset": payload.get("ptz_preset"),
+        # Etapa 3: Tratamento
+        "crop_enabled": crop_enabled,
+        "crop_x": crop_x,
+        "crop_y": crop_y,
+        "crop_width": crop_w,
+        "crop_height": crop_h,
+        # Etapa 4: Filtro por Modelo (IA)
+        "model_filter_enabled": model_filter_enabled,
+        "filter_model_checkpoint": filter_model_checkpoint,
+        "filter_labels": filter_labels,
+        "filter_confidence": filter_confidence,
+        # Etapa 5: Lote & Coleta
+        "capture_mode": "history" if payload.get("capture_mode") == "history" else "live",
+        "start_date": payload.get("start_date") or None,
+        "end_date": payload.get("end_date") or None,
+        "interval_seconds": max(float(payload.get("interval_seconds") or 600.0), 1.0),
+        "interval_mode": "clock_aligned" if payload.get("interval_mode") == "clock_aligned" else "fixed",
+        "clock_minutes": int(payload["clock_minutes"]) if payload.get("clock_minutes") not in (None, "") else None,
+        "clock_seconds": int(payload["clock_seconds"]) if payload.get("clock_seconds") not in (None, "") else None,
+        "images_per_task": max(int(payload.get("images_per_task") or 200), 1),
+        "auto_remove": bool(payload.get("auto_remove", True)),
+        "ptz_mode": "presets" if payload.get("ptz_mode") == "presets" else "any",
+        "selected_presets": selected_presets,
+    }
+    clean_name = (profile_name or payload.get("profile_name") or "").strip()
+    entry["profile_name"] = clean_name or _default_profile_name(entry)
+    return entry
+
+
+def save_acquisition_config(
+    payload: Dict[str, Any],
+    profile_id: Optional[str] = None,
+    profile_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Salva ou atualiza uma configuração completa (Etapas 1 a 4) em acquisition_configs.json."""
+    with _SAVED_CONFIGS_LOCK:
+        items = _read_saved_acquisition_configs_unlocked()
+        req_id = (profile_id or payload.get("id") or "").strip()
+
+        existing_idx = None
+        if req_id:
+            for idx, it in enumerate(items):
+                if it.get("id") == req_id:
+                    existing_idx = idx
+                    break
+        else:
+            cam_key = str(payload.get("camera_name") or "").strip().casefold()
+            proj_key = str(payload.get("cvat_project_name") or "").strip().casefold()
+            prefix_key = str(payload.get("task_prefix") or "").strip().casefold()
+            for idx, it in enumerate(items):
+                if (
+                    str(it.get("camera_name") or "").strip().casefold() == cam_key
+                    and str(it.get("cvat_project_name") or "").strip().casefold() == proj_key
+                    and str(it.get("task_prefix") or "").strip().casefold() == prefix_key
+                ):
+                    existing_idx = idx
+                    req_id = it.get("id")
+                    break
+
+        prev = items[existing_idx] if existing_idx is not None else None
+        chosen_name = (profile_name or payload.get("profile_name") or "").strip()
+        if not chosen_name and prev and not payload.get("auto_rename"):
+            # Preserva nome personalizado anterior se o usuário só alterou parâmetros internos
+            chosen_name = prev.get("profile_name") or ""
+
+        entry = _normalize_saved_config_entry(payload, profile_id=req_id or None, profile_name=chosen_name)
+        if existing_idx is not None:
+            items.pop(existing_idx)
+        items.insert(0, entry)
+        items = items[:50]
+        try:
+            _write_saved_acquisition_configs_unlocked(items)
+        except Exception as exc:
+            logger.error(f"Erro ao salvar configuração de aquisição: {exc}")
+        return entry
+
+
+def delete_saved_acquisition_config(config_id: str) -> bool:
+    """Remove uma configuração salva pelo ID."""
+    target = (config_id or "").strip()
+    if not target:
+        return False
+    with _SAVED_CONFIGS_LOCK:
+        items = _read_saved_acquisition_configs_unlocked()
+        filtered = [it for it in items if it.get("id") != target]
+        if len(filtered) == len(items):
+            return False
+        try:
+            _write_saved_acquisition_configs_unlocked(filtered)
+            return True
+        except Exception as exc:
+            logger.error(f"Erro ao excluir configuração salva de aquisição: {exc}")
+            return False
 
 
 def extract_camera_name_from_url(url: str) -> Optional[str]:
@@ -389,6 +610,12 @@ def test_snapshot_capture(
                     "error": f"A resposta do Digifort não é uma imagem válida (Content-Type: {content_type}).",
                 }
             b64_data = base64.b64encode(resp.content).decode("utf-8")
+            img_w, img_h = None, None
+            try:
+                with Image.open(io.BytesIO(resp.content)) as im:
+                    img_w, img_h = im.size
+            except Exception:
+                pass
 
             # Salva no histórico automaticamente em caso de sucesso
             save_camera_url(clean_url)
@@ -399,6 +626,8 @@ def test_snapshot_capture(
             return {
                 "success": True,
                 "preview_base64": f"data:image/jpeg;base64,{b64_data}",
+                "width": img_w,
+                "height": img_h,
                 "size_kb": round(len(resp.content) / 1024, 1),
                 "protocol": "HTTP Snapshot",
                 "extracted_camera": extracted_cam,
@@ -406,6 +635,273 @@ def test_snapshot_capture(
             }
     except Exception as exc:
         return {"success": False, "error": f"Erro de conexão com Digifort: {str(exc)}"}
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+
+
+def is_valid_image_bytes(data: bytes) -> bool:
+    """Verifica se os bytes formam uma imagem decodificável e não vazia."""
+    if not data:
+        return False
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            return img.width > 0 and img.height > 0
+    except Exception:
+        return False
+
+
+def is_valid_image_file(path: Path) -> bool:
+    """Verifica se o arquivo no disco existe, não está vazio e é uma imagem íntegra."""
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        with Image.open(path) as img:
+            img.load()
+            return img.width > 0 and img.height > 0
+    except Exception:
+        return False
+
+
+def crop_and_prepare_image_bytes(
+    data: bytes,
+    crop_box: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[bytes]:
+    """Valida a imagem e aplica recorte (x, y, width, height) quando configurado."""
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            if img.width <= 0 or img.height <= 0:
+                return None
+
+            if crop_box is None:
+                return data
+
+            req_x, req_y, req_w, req_h = crop_box
+            if req_w <= 0 or req_h <= 0:
+                return data
+
+            img_w, img_h = img.size
+            x1 = max(0, min(int(req_x), max(0, img_w - int(req_w))))
+            y1 = max(0, min(int(req_y), max(0, img_h - int(req_h))))
+            x2 = min(img_w, x1 + int(req_w))
+            y2 = min(img_h, y1 + int(req_h))
+            if x2 <= x1 or y2 <= y1:
+                return None
+
+            cropped = img.crop((x1, y1, x2, y2))
+            if cropped.mode not in ("RGB", "L"):
+                cropped = cropped.convert("RGB")
+            out_buf = io.BytesIO()
+            cropped.save(out_buf, format="JPEG", quality=95)
+            return out_buf.getvalue()
+    except Exception:
+        return None
+
+
+def _write_atomic_bytes(target_path: Path, prepared: bytes) -> bool:
+    """Grava bytes de imagem já validados atomicamente via arquivo temporário."""
+    tmp_path = target_path.with_name(f".{target_path.name}.tmp")
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_path, "wb") as fp:
+            fp.write(prepared)
+            fp.flush()
+            os.fsync(fp.fileno())
+        if not is_valid_image_file(tmp_path):
+            return False
+        os.replace(tmp_path, target_path)
+        return True
+    except Exception:
+        return False
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def atomic_save_image_bytes(
+    target_path: Path,
+    data: bytes,
+    crop_box: Optional[Tuple[int, int, int, int]] = None,
+) -> bool:
+    """Valida, recorta (se configurado) e grava a imagem de forma atômica via arquivo temporário."""
+    prepared = crop_and_prepare_image_bytes(data, crop_box=crop_box)
+    if not prepared:
+        return False
+    return _write_atomic_bytes(target_path, prepared)
+
+
+def _extract_rejected_image_paths(error_message: str, batch: List[Path]) -> List[Path]:
+    """Identifica arquivos do lote citados em erros de parse/imagem inválida do CVAT."""
+    if not error_message:
+        return []
+    lowered = error_message.lower()
+    is_image_parse_error = (
+        "invalidimageerror" in lowered
+        or "failed to parse image" in lowered
+        or "cannot identify image" in lowered
+        or "truncated" in lowered
+    )
+    if not is_image_parse_error:
+        return []
+    return [p for p in batch if p.name in error_message]
+
+
+def parse_digifort_api_error(content: bytes) -> Optional[Tuple[Optional[int], str]]:
+    """Extrai código e mensagem de respostas de erro XML ou JSON da API HTTP do Digifort."""
+    if not content:
+        return None
+    text = content.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            resp_obj = payload.get("Response") if isinstance(payload, dict) else None
+            if isinstance(resp_obj, dict) and ("Code" in resp_obj or "Message" in resp_obj):
+                code_raw = resp_obj.get("Code")
+                code = int(code_raw) if code_raw is not None and str(code_raw).lstrip("-").isdigit() else None
+                msg = str(resp_obj.get("Message") or "").strip()
+                return code, msg
+        except Exception:
+            pass
+
+    if "<Response>" in text:
+        code_match = re.search(r"<Code>\s*(-?\d+)\s*</Code>", text, re.IGNORECASE)
+        msg_match = re.search(r"<Message>(.*?)</Message>", text, re.IGNORECASE | re.DOTALL)
+        code = int(code_match.group(1)) if code_match else None
+        msg = msg_match.group(1).strip() if msg_match else ""
+        if code is not None or msg:
+            return code, msg
+
+    return None
+
+
+def resolve_clock_multiples(
+    interval_seconds: float,
+    clock_minutes: Optional[int] = None,
+    clock_seconds: Optional[int] = None,
+) -> Tuple[int, int]:
+    """Resolve (múltiplo_minutos, múltiplo_segundos) no intervalo 1..60."""
+    step = max(float(interval_seconds), 1.0)
+    if clock_minutes is not None:
+        m_step = max(1, min(60, int(clock_minutes)))
+    elif step >= 60.0:
+        m_step = max(1, min(60, int(round(step / 60.0))))
+    else:
+        m_step = 1
+
+    if clock_seconds is not None:
+        s_step = max(1, min(60, int(clock_seconds)))
+    elif clock_minutes is None and step < 60.0:
+        s_step = max(1, min(60, int(round(step))))
+    else:
+        s_step = 60
+
+    return m_step, s_step
+
+
+def align_timestamp_to_clock(
+    ts: float,
+    interval_seconds: float,
+    inclusive: bool = True,
+    clock_minutes: Optional[int] = None,
+    clock_seconds: Optional[int] = None,
+) -> float:
+    """Alinha um timestamp aos múltiplos exatos de minuto (1..60) e segundo (1..60) em cada hora.
+
+    Exemplo:
+    - clock_minutes=2, clock_seconds=60 -> minutos :00, :02, :04, ... sempre no segundo :00.
+    - clock_minutes=2, clock_seconds=30 -> minutos :00, :02, :04, ... nos segundos :00 e :30.
+    """
+    m_step, s_step = resolve_clock_multiples(interval_seconds, clock_minutes, clock_seconds)
+    valid_mins = [m for m in range(60) if m % m_step == 0]
+    valid_secs = [s for s in range(60) if s % s_step == 0]
+
+    dt = datetime.fromtimestamp(ts)
+    hour_dt = dt.replace(minute=0, second=0, microsecond=0)
+    eps = 1e-6
+
+    for m in valid_mins:
+        if m < dt.minute:
+            continue
+        for s in valid_secs:
+            cand_ts = hour_dt.replace(minute=m, second=s).timestamp()
+            if (inclusive and cand_ts >= ts - eps) or (not inclusive and cand_ts > ts + eps):
+                return cand_ts
+
+    return (hour_dt + timedelta(hours=1)).timestamp()
+
+
+def advance_capture_cursor(
+    current_ts: float,
+    interval_seconds: float,
+    interval_mode: str = "fixed",
+    clock_minutes: Optional[int] = None,
+    clock_seconds: Optional[int] = None,
+) -> float:
+    """Avança o cursor temporal respeitando o modo padrão ('fixed') ou múltiplos no relógio ('clock_aligned')."""
+    step = max(float(interval_seconds), 1.0)
+    if interval_mode == "clock_aligned":
+        return align_timestamp_to_clock(
+            current_ts,
+            step,
+            inclusive=False,
+            clock_minutes=clock_minutes,
+            clock_seconds=clock_seconds,
+        )
+    return current_ts + step
+
+
+def estimate_capture_count(
+    start_ts: float,
+    end_ts: float,
+    interval_seconds: float,
+    interval_mode: str = "fixed",
+    clock_minutes: Optional[int] = None,
+    clock_seconds: Optional[int] = None,
+) -> int:
+    """Estima quantas capturas ocorrerão no intervalo [start_ts, end_ts) dado o modo escolhido."""
+    step = max(float(interval_seconds), 1.0)
+    if end_ts <= start_ts:
+        return 0
+    if interval_mode != "clock_aligned":
+        return int(math.ceil((end_ts - start_ts) / step))
+
+    m_step, s_step = resolve_clock_multiples(step, clock_minutes, clock_seconds)
+    valid_mins = [m for m in range(60) if m % m_step == 0]
+    valid_secs = [s for s in range(60) if s % s_step == 0]
+    per_hour = len(valid_mins) * len(valid_secs)
+
+    start_dt = datetime.fromtimestamp(start_ts)
+    end_dt = datetime.fromtimestamp(end_ts)
+    start_hour = start_dt.replace(minute=0, second=0, microsecond=0)
+    end_hour = end_dt.replace(minute=0, second=0, microsecond=0)
+
+    def _count_in_hour(hour_base: datetime, low_ts: float, high_ts: float) -> int:
+        cnt = 0
+        for m in valid_mins:
+            for s in valid_secs:
+                cand = hour_base.replace(minute=m, second=s).timestamp()
+                if low_ts - 1e-6 <= cand < high_ts - 1e-6:
+                    cnt += 1
+        return cnt
+
+    if start_hour == end_hour:
+        return _count_in_hour(start_hour, start_ts, end_ts)
+
+    next_hour = start_hour + timedelta(hours=1)
+    first_hour_count = _count_in_hour(start_hour, start_ts, next_hour.timestamp())
+    full_hours = max(0, int(round((end_hour - next_hour).total_seconds() / 3600.0)))
+    last_hour_count = _count_in_hour(end_hour, end_hour.timestamp(), end_ts)
+    return first_hour_count + (full_hours * per_hour) + last_hour_count
 
 
 @dataclass
@@ -424,6 +920,9 @@ class AcquisitionWorkerConfig:
     cvat_organization: str = ""
     task_prefix: str = ""
     interval_seconds: float = 600.0
+    interval_mode: str = "fixed"  # "fixed" (padrão) ou "clock_aligned" (múltiplos do minuto/relógio)
+    clock_minutes: Optional[int] = None
+    clock_seconds: Optional[int] = None
     images_per_task: int = 200
     auto_remove: bool = True
     ptz_pan: Optional[float] = None
@@ -435,27 +934,45 @@ class AcquisitionWorkerConfig:
     capture_mode: str = "live"  # "live" ou "history"
     start_date: Optional[str] = None
     end_date: Optional[str] = None
+    crop_enabled: bool = False
+    crop_x: Optional[int] = None
+    crop_y: Optional[int] = None
+    crop_width: Optional[int] = None
+    crop_height: Optional[int] = None
+    model_filter_enabled: bool = False
+    filter_model_checkpoint: str = ""
+    filter_labels: list[str] = field(default_factory=list)
+    filter_confidence: float = 0.50
     sync_pipeline: bool = True
     auto_start: bool = True
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
 
 
 class ActiveWorker:
-    def __init__(self, config: AcquisitionWorkerConfig, is_new: bool = False):
+    def __init__(self, config: AcquisitionWorkerConfig, is_new: bool = False, on_state_change=None):
         self.config = config
-        self.status: str = "stopped"  # "running", "paused", "stopped", "reconnecting", "error"
+        self.status: str = "stopped"  # "running", "paused", "stopped", "completed", "reconnecting", "error"
         self.last_status_message: str = "Pronto para iniciar"
         self.captured_count: int = 0
+        self.filtered_ignored_count: int = 0
         self.tasks_created: int = 0
+        self._filter_model: Any = None
+        self._filter_model_path: Optional[str] = None
         self.last_capture_time: Optional[str] = None
         self.next_capture_time: Optional[str] = None
         self.current_recording_time: Optional[str] = None
         self._last_image_filename: Optional[str] = None
         self._last_image_iso: Optional[str] = None
-        self.logs: deque = deque(maxlen=40)
+        self.logs: deque = deque(maxlen=100)
         self.history_cursor: Optional[float] = None
+        self._history_attempts: int = 0
+        self._history_missing_count: int = 0
+        self._last_failed_attempt: Optional[str] = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        self._history_finished: bool = False
+        self._history_completed_ok: bool = False
+        self._on_state_change = on_state_change
         self._thread: Optional[threading.Thread] = None
         self.camera_folder = CAMERAS_DATA_DIR / config.camera_name
         self.camera_folder.mkdir(parents=True, exist_ok=True)
@@ -482,10 +999,14 @@ class ActiveWorker:
             logger.warning(f"[{self.config.camera_name}] Aviso ao limpar arquivos antigos para novo worker: {exc}")
 
         self.captured_count = 0
+        self.filtered_ignored_count = 0
         self.tasks_created = 0
         self._last_image_filename = None
         self._last_image_iso = None
         self.last_capture_time = None
+        self._history_attempts = 0
+        self._history_missing_count = 0
+        self._last_failed_attempt = None
 
         if self.config.capture_mode == "history":
             self.history_cursor = self._resolve_start_timestamp()
@@ -512,17 +1033,47 @@ class ActiveWorker:
                 pass
         return self.current_recording_time
 
+    def _clock_params(self) -> Tuple[Optional[int], Optional[int]]:
+        return (
+            getattr(self.config, "clock_minutes", None),
+            getattr(self.config, "clock_seconds", None),
+        )
+
+    def _get_crop_box(self) -> Optional[Tuple[int, int, int, int]]:
+        """Retorna (x, y, width, height) quando o recorte de imagem está habilitado e válido."""
+        if not getattr(self.config, "crop_enabled", False):
+            return None
+        w = getattr(self.config, "crop_width", None)
+        h = getattr(self.config, "crop_height", None)
+        if not w or not h or int(w) <= 0 or int(h) <= 0:
+            return None
+        x = max(0, int(getattr(self.config, "crop_x", 0) or 0))
+        y = max(0, int(getattr(self.config, "crop_y", 0) or 0))
+        return (x, y, int(w), int(h))
+
     def _resolve_start_timestamp(self) -> float:
+        start_ts = datetime.now().timestamp() - (30 * 86400)
         if self.config.start_date:
             try:
                 raw = str(self.config.start_date).strip()
                 if raw.replace(".", "", 1).isdigit():
                     days = float(raw)
-                    return datetime.now().timestamp() - (days * 86400)
-                return datetime.fromisoformat(raw).timestamp()
+                    start_ts = datetime.now().timestamp() - (days * 86400)
+                else:
+                    start_ts = datetime.fromisoformat(raw).timestamp()
             except Exception:
                 pass
-        return datetime.now().timestamp() - (30 * 86400)
+
+        if getattr(self.config, "interval_mode", "fixed") == "clock_aligned":
+            c_min, c_sec = self._clock_params()
+            return align_timestamp_to_clock(
+                start_ts,
+                self.config.interval_seconds,
+                inclusive=True,
+                clock_minutes=c_min,
+                clock_seconds=c_sec,
+            )
+        return start_ts
 
     def _resolve_end_timestamp(self) -> float:
         now_ts = datetime.now().timestamp()
@@ -579,8 +1130,11 @@ class ActiveWorker:
                 "last_image": last_filename or self._last_image_filename,
                 "last_image_at": last_file_dt.isoformat() if last_file_dt else self._last_image_iso,
                 "captured_count": self.captured_count,
+                "filtered_ignored_count": self.filtered_ignored_count,
                 "tasks_created": self.tasks_created,
                 "interval_seconds": self.config.interval_seconds,
+                "last_status_message": self.last_status_message,
+                "logs": list(self.logs)[-30:],
                 "updated_at": datetime.now().isoformat(),
             }
             tmp_path = self.history_file.with_suffix(".json.tmp")
@@ -618,11 +1172,17 @@ class ActiveWorker:
                 if saved_cursor is not None and isinstance(saved_cursor, (int, float)):
                     self.history_cursor = float(saved_cursor)
                     self.captured_count = max(self.captured_count, int(data.get("captured_count", 0)))
+                    self.filtered_ignored_count = max(self.filtered_ignored_count, int(data.get("filtered_ignored_count", 0)))
                     self.tasks_created = max(self.tasks_created, int(data.get("tasks_created", 0)))
                     self._last_image_filename = data.get("last_image")
                     self._last_image_iso = data.get("last_image_at")
                     saved_rec_time = data.get("current_recording_time") or datetime.fromtimestamp(self.history_cursor).strftime("%d/%m/%Y %H:%M:%S")
                     self.current_recording_time = saved_rec_time
+                    if data.get("last_status_message"):
+                        self.last_status_message = str(data["last_status_message"])
+                    if isinstance(data.get("logs"), list) and not self.logs:
+                        for entry in data["logs"]:
+                            self.logs.append(str(entry))
                     if self._last_image_iso:
                         try:
                             self.last_capture_time = datetime.fromisoformat(self._last_image_iso).strftime("%H:%M:%S")
@@ -637,7 +1197,7 @@ class ActiveWorker:
         if self.config.capture_mode != "history" or not self.config.start_date:
             try:
                 images = sorted(
-                    [p for p in self.camera_folder.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}],
+                    [p for p in self.camera_folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and is_valid_image_file(p)],
                     key=lambda p: p.name,
                 )
                 if images:
@@ -646,7 +1206,15 @@ class ActiveWorker:
                     if match:
                         dt_str = f"{match.group(1)} {match.group(2).replace('-', ':')}"
                         last_dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
-                        resumed_cursor = last_dt.timestamp() + self.config.interval_seconds
+                        interval_mode = getattr(self.config, "interval_mode", "fixed")
+                        c_min, c_sec = self._clock_params()
+                        resumed_cursor = advance_capture_cursor(
+                            last_dt.timestamp(),
+                            self.config.interval_seconds,
+                            interval_mode,
+                            clock_minutes=c_min,
+                            clock_seconds=c_sec,
+                        )
                         self.history_cursor = resumed_cursor
                         self.current_recording_time = datetime.fromtimestamp(resumed_cursor).strftime("%d/%m/%Y %H:%M:%S")
                         self.last_capture_time = last_dt.strftime("%H:%M:%S")
@@ -670,6 +1238,8 @@ class ActiveWorker:
             return
         self._stop_event.clear()
         self._pause_event.clear()
+        self._history_finished = False
+        self._history_completed_ok = False
         self.status = "running"
         self.config.auto_start = True
 
@@ -714,15 +1284,47 @@ class ActiveWorker:
 
     def _worker_loop(self) -> None:
         """Loop principal do worker com resiliencia total e retry a cada 13s."""
+        next_aligned_live_ts: Optional[float] = None
         while not self._stop_event.is_set():
             if self._pause_event.is_set():
+                next_aligned_live_ts = None
                 time.sleep(1.0)
                 continue
 
             try:
+                interval_mode = getattr(self.config, "interval_mode", "fixed")
+                is_live_phase = (self.config.capture_mode != "history") or getattr(self, "_caught_up_to_live", False)
+
+                if is_live_phase and interval_mode == "clock_aligned":
+                    now_ts = time.time()
+                    c_min, c_sec = self._clock_params()
+                    if next_aligned_live_ts is None:
+                        next_aligned_live_ts = align_timestamp_to_clock(
+                            now_ts,
+                            self.config.interval_seconds,
+                            inclusive=True,
+                            clock_minutes=c_min,
+                            clock_seconds=c_sec,
+                        )
+                    wait_for = next_aligned_live_ts - now_ts
+                    if wait_for > 0.5:
+                        self.next_capture_time = datetime.fromtimestamp(next_aligned_live_ts).strftime("%H:%M:%S")
+                        self.last_status_message = f"Aguardando horário múltiplo ({self.next_capture_time})..."
+                        self.append_log(f"⏰ Modo múltiplos do relógio: aguardando próximo horário ({self.next_capture_time})...")
+                        self._wait_seconds(wait_for)
+                        if self._stop_event.is_set() or self._pause_event.is_set():
+                            next_aligned_live_ts = None
+                            continue
+
                 # 1. Captura snapshot da camera (retorna sucesso e se é download histórico acelerado)
                 success, is_history_download = self._capture_frame()
+                if self._history_finished:
+                    self._finalize_history_collection()
+                    break
+                if self._stop_event.is_set():
+                    break
                 if not success:
+                    next_aligned_live_ts = None
                     self.status = "reconnecting"
                     self.last_status_message = f"Câmera offline. Tentando reconectar a cada {int(DEFAULT_RETRY_INTERVAL)}s..."
                     self.append_log(f"⚠️ Falha de captura. Tentando novamente em {int(DEFAULT_RETRY_INTERVAL)}s...")
@@ -741,28 +1343,177 @@ class ActiveWorker:
 
                 # 3. Aguarda próximo ciclo:
                 if is_history_download:
+                    next_aligned_live_ts = None
                     # No modo histórico, o download é rápido/acelerado (sem esperar 10 min na vida real)
                     self._wait_seconds(0.2)
+                elif interval_mode == "clock_aligned":
+                    base_ts = max(time.time(), next_aligned_live_ts or time.time())
+                    c_min, c_sec = self._clock_params()
+                    next_aligned_live_ts = align_timestamp_to_clock(
+                        base_ts,
+                        self.config.interval_seconds,
+                        inclusive=False,
+                        clock_minutes=c_min,
+                        clock_seconds=c_sec,
+                    )
+                    self.next_capture_time = datetime.fromtimestamp(next_aligned_live_ts).strftime("%H:%M:%S")
+                    self._wait_seconds(max(0.0, next_aligned_live_ts - time.time()))
                 else:
-                    # No modo ao vivo, aguarda o intervalo configurado em tempo real
+                    next_aligned_live_ts = None
+                    # No modo ao vivo padrão, aguarda o intervalo configurado em tempo real
                     next_dt = datetime.now().timestamp() + self.config.interval_seconds
                     self.next_capture_time = datetime.fromtimestamp(next_dt).strftime("%H:%M:%S")
                     self._wait_seconds(self.config.interval_seconds)
 
             except Exception as exc:
+                next_aligned_live_ts = None
                 self.status = "reconnecting"
                 self.last_status_message = f"Erro no ciclo: {str(exc)}"
                 self.append_log(f"❌ Erro: {exc}. Retentando em {int(DEFAULT_RETRY_INTERVAL)}s...")
                 self._wait_seconds(DEFAULT_RETRY_INTERVAL)
 
-        self.status = "stopped"
+        if self._history_finished and self._history_completed_ok:
+            self.status = "completed"
+        elif self.status != "error":
+            self.status = "stopped"
+
+    def _finalize_history_collection(self) -> None:
+        """Envia imagens pendentes (< images_per_task) ao concluir o período histórico configurado."""
+        uploaded_ok = self._check_and_upload_batch(flush_partial=True)
+        self._history_completed_ok = uploaded_ok
+        if uploaded_ok:
+            self.config.auto_start = False
+            if self.captured_count == 0 and self._history_missing_count > 0:
+                self.last_status_message = (
+                    f"Concluído sem imagens: 0 salvas em {self._history_attempts} tentativa(s) (sem gravação no período)."
+                )
+                self.append_log(
+                    f"⚠️ Coleta finalizada sem salvar imagens ({self._history_missing_count}/{self._history_attempts} "
+                    f"tentativas sem gravação no Digifort). Última tentativa: {self._last_failed_attempt or '-'}"
+                )
+            elif self.captured_count == 0 and self.filtered_ignored_count > 0:
+                self.last_status_message = (
+                    f"Concluído sem imagens: 0 salvas ({self.filtered_ignored_count} ignorada(s) pelo filtro IA)."
+                )
+                self.append_log(
+                    f"🏁 Coleta histórica finalizada: {self.filtered_ignored_count} frame(s) ignorado(s) pelo filtro IA."
+                )
+            else:
+                self.last_status_message = "Coleta histórica concluída (imagens enviadas ao CVAT)."
+                self.append_log("🏁 Coleta histórica finalizada com envio das imagens pendentes.")
+        else:
+            self.last_status_message = "Período histórico concluído, mas houve falha ao enviar lote final ao CVAT."
+            self.append_log("⚠️ Período histórico concluído, porém o envio do lote final ao CVAT falhou.")
+        self.save_checkpoint()
+        if self._on_state_change:
+            try:
+                self._on_state_change()
+            except Exception as exc:
+                logger.warning(f"[{self.config.camera_name}] Erro ao persistir estado após finalização: {exc}")
 
     def _wait_seconds(self, seconds: float) -> None:
         start_wait = time.time()
         while time.time() - start_wait < seconds:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._pause_event.is_set():
                 break
             time.sleep(0.1)
+
+    def _advance_history_cursor(self, last_filename: Optional[str] = None, last_file_dt: Optional[datetime] = None) -> None:
+        """Avança o cursor histórico conforme o modo de intervalo e persiste o checkpoint."""
+        interval_mode = getattr(self.config, "interval_mode", "fixed")
+        c_min, c_sec = self._clock_params()
+        self.history_cursor = advance_capture_cursor(
+            self.history_cursor,
+            self.config.interval_seconds,
+            interval_mode,
+            clock_minutes=c_min,
+            clock_seconds=c_sec,
+        )
+        self.current_recording_time = self.get_current_recording_time_display()
+        self.save_checkpoint(last_filename=last_filename, last_file_dt=last_file_dt)
+        if self.config.end_date and self.history_cursor is not None:
+            end_ts = self._resolve_end_timestamp()
+            if self.history_cursor >= end_ts:
+                self._history_finished = True
+                self.append_log("🏁 Fim do período histórico configurado atingido. Enviando lote final ao CVAT...")
+                self._stop_event.set()
+
+    def _ensure_filter_model_loaded(self) -> Any:
+        """Carrega e reutiliza em cache o modelo YOLO configurado para filtro de frames."""
+        from app.frameworks.yolo.predictor import YoloPredictor, resolve_model_checkpoint_path
+
+        ckpt_ref = (getattr(self.config, "filter_model_checkpoint", "") or "").strip()
+        ckpt_path = resolve_model_checkpoint_path(ckpt_ref)
+        resolved = str(ckpt_path.resolve())
+        if self._filter_model is None or self._filter_model_path != resolved:
+            self._filter_model = YoloPredictor().load_model(ckpt_path)
+            self._filter_model_path = resolved
+        return self._filter_model
+
+    def _passes_model_filter(self, prepared_bytes: bytes) -> Tuple[bool, List[str]]:
+        """Verifica se o frame contém alguma das labels selecionadas usando o modelo configurado."""
+        if not getattr(self.config, "model_filter_enabled", False):
+            return True, []
+
+        model = self._ensure_filter_model_loaded()
+        conf = max(0.01, min(1.0, float(getattr(self.config, "filter_confidence", 0.50) or 0.50)))
+        with Image.open(io.BytesIO(prepared_bytes)) as img:
+            rgb_img = img.convert("RGB")
+            results = model.predict(source=rgb_img, conf=conf, verbose=False)
+
+        detected_names: List[str] = []
+        seen_det = set()
+        for result in results or []:
+            boxes = getattr(result, "boxes", None)
+            if boxes is None:
+                continue
+            names_map = getattr(result, "names", None) or getattr(model, "names", {}) or {}
+            for box in boxes:
+                cls_id = int(box.cls.item())
+                if isinstance(names_map, list):
+                    cname = str(names_map[cls_id]) if 0 <= cls_id < len(names_map) else str(cls_id)
+                else:
+                    cname = str(names_map.get(cls_id, cls_id))
+                if cname.casefold() not in seen_det:
+                    seen_det.add(cname.casefold())
+                    detected_names.append(cname)
+
+        target_labels = [
+            str(lbl).strip()
+            for lbl in (getattr(self.config, "filter_labels", []) or [])
+            if str(lbl).strip()
+        ]
+        if not target_labels:
+            return False, detected_names
+
+        target_set = {lbl.casefold() for lbl in target_labels}
+        matched = any(name.strip().casefold() in target_set for name in detected_names)
+        return matched, detected_names
+
+    def _save_captured_bytes(
+        self,
+        target_path: Path,
+        raw_bytes: bytes,
+        crop_box: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Tuple[str, List[str]]:
+        """Prepara (valida/recorta), aplica filtro IA se habilitado e salva atomicamente."""
+        prepared = crop_and_prepare_image_bytes(raw_bytes, crop_box=crop_box)
+        if not prepared:
+            return "invalid", []
+
+        if getattr(self.config, "model_filter_enabled", False):
+            try:
+                matched, detected_names = self._passes_model_filter(prepared)
+            except Exception as exc:
+                self.append_log(f"❌ Erro no filtro por modelo IA: {exc}")
+                self.last_status_message = f"Erro no filtro IA: {exc}"
+                return "filter_error", []
+            if not matched:
+                return "ignored_filter", detected_names
+
+        if not _write_atomic_bytes(target_path, prepared):
+            return "invalid", []
+        return "saved", []
 
     def _capture_frame(self) -> Tuple[bool, bool]:
         """
@@ -816,7 +1567,8 @@ class ActiveWorker:
             if self.config.end_date:
                 end_ts = self._resolve_end_timestamp()
                 if self.history_cursor >= end_ts:
-                    self.append_log("🏁 Fim do período histórico configurado atingido. Encerrando worker.")
+                    self._history_finished = True
+                    self.append_log("🏁 Fim do período histórico configurado atingido. Verificando lote final...")
                     self.save_checkpoint()
                     self._stop_event.set()
                     return True, False
@@ -825,7 +1577,16 @@ class ActiveWorker:
                     self._caught_up_to_live = True
                     self.append_log(f"🏁 Gravações passadas concluídas! Transicionando para captura contínua ao vivo a cada {int(self.config.interval_seconds)}s.")
                 is_history = False
+                if getattr(self.config, "interval_mode", "fixed") == "clock_aligned":
+                    wait_to_tick = self.history_cursor - now_ts
+                    if wait_to_tick > 0.5:
+                        self.next_capture_time = datetime.fromtimestamp(self.history_cursor).strftime("%H:%M:%S")
+                        self._wait_seconds(wait_to_tick)
+                        if self._stop_event.is_set() or self._pause_event.is_set():
+                            return True, False
+                        now = datetime.now()
 
+        crop_box = self._get_crop_box()
         if is_history:
             captured_dt = datetime.fromtimestamp(self.history_cursor)
             stamp_str = captured_dt.strftime(STAMP_FORMAT)
@@ -848,31 +1609,85 @@ class ActiveWorker:
                 "Height": "-1",
                 "Quality": "100",
             }
+            attempt_label = captured_dt.strftime("%d/%m/%Y %H:%M:%S")
+            self._history_attempts += 1
             try:
                 with httpx.Client(timeout=10.0, verify=False) as client:
                     resp = client.get(playback_url, params=params, auth=auth)
                     resp.raise_for_status()
-                    if not resp.content or "image" not in resp.headers.get("content-type", ""):
-                        # Gravação inexistente/lacuna: avança intervalo e salva checkpoint
-                        self.history_cursor += self.config.interval_seconds
-                        self.current_recording_time = self.get_current_recording_time_display()
-                        self.save_checkpoint()
+                    content_type = resp.headers.get("content-type", "").lower()
+                    if not resp.content or "image" not in content_type:
+                        self._history_missing_count += 1
+                        api_err = parse_digifort_api_error(resp.content)
+                        if api_err is not None:
+                            err_code, err_msg = api_err
+                            if err_code in {3, 4, 5}:
+                                detail = f"Sem permissão de Playback no Digifort (Code {err_code}): {err_msg}"
+                                self.status = "error"
+                                self.last_status_message = detail
+                                self.config.auto_start = False
+                                self.append_log(f"❌ {detail}. Verifique as permissões do usuário informado na URL.")
+                                self.save_checkpoint()
+                                self._stop_event.set()
+                                return True, False
+                            if err_code == 10200:
+                                fail_msg = (
+                                    f"⏭️ Tentativa em {attempt_label} ({host}:{port} Cam={self.config.camera_name}): "
+                                    f"sem gravação no Digifort (Code 10200: {err_msg})"
+                                )
+                            else:
+                                fail_msg = (
+                                    f"⚠️ Tentativa em {attempt_label} ({host}:{port} Cam={self.config.camera_name}) "
+                                    f"falhou (Code {err_code}: {err_msg})"
+                                )
+                        else:
+                            fail_msg = (
+                                f"⚠️ Tentativa em {attempt_label} ({host}:{port} Cam={self.config.camera_name}) "
+                                f"sem imagem retornada (Content-Type: {content_type or 'vazio'})"
+                            )
+                        self._last_failed_attempt = fail_msg
+                        self.last_status_message = fail_msg
+                        self.append_log(fail_msg)
+                        self._advance_history_cursor()
                         return True, True
-                    target_path.write_bytes(resp.content)
-                self.history_cursor += self.config.interval_seconds
+                    save_status, detected_names = self._save_captured_bytes(target_path, resp.content, crop_box=crop_box)
+                    if save_status == "ignored_filter":
+                        self.filtered_ignored_count += 1
+                        expected_str = ", ".join(self.config.filter_labels or []) or "-"
+                        found_str = ", ".join(detected_names) if detected_names else "nenhuma"
+                        msg = (
+                            f"⏭️ Frame histórico ignorado pelo filtro IA ({attempt_label}): "
+                            f"esperado [{expected_str}], detectado [{found_str}]"
+                        )
+                        self.last_status_message = msg
+                        self.append_log(msg)
+                        self._advance_history_cursor()
+                        return True, True
+                    if save_status == "filter_error":
+                        self._history_missing_count += 1
+                        self._advance_history_cursor()
+                        return True, True
+                    if save_status != "saved":
+                        self._history_missing_count += 1
+                        fail_msg = f"⚠️ Tentativa em {attempt_label}: frame corrompido/inválido ignorado ({filename})"
+                        self._last_failed_attempt = fail_msg
+                        self.append_log(fail_msg)
+                        self._advance_history_cursor()
+                        return True, True
                 self.captured_count += 1
                 self.last_capture_time = captured_dt.strftime("%H:%M:%S")
-                self.current_recording_time = captured_dt.strftime("%d/%m/%Y %H:%M:%S")
                 self._last_image_filename = filename
                 self._last_image_iso = captured_dt.isoformat()
-                self.save_checkpoint(last_filename=filename, last_file_dt=captured_dt)
-                self.append_log(f"📸 Foto histórica salva ({captured_dt.strftime('%d/%m/%Y %H:%M:%S')}): {filename}")
+                self._advance_history_cursor(last_filename=filename, last_file_dt=captured_dt)
+                self.append_log(f"📸 Foto histórica salva ({attempt_label}): {filename}")
                 return True, True
             except Exception as e:
-                self.append_log(f"⚠️ Erro ao buscar snapshot histórico: {e}")
-                self.history_cursor += self.config.interval_seconds
-                self.current_recording_time = self.get_current_recording_time_display()
-                self.save_checkpoint()
+                self._history_missing_count += 1
+                fail_msg = f"⚠️ Tentativa em {attempt_label} ({host}:{port} Cam={self.config.camera_name}) falhou: {e}"
+                self._last_failed_attempt = fail_msg
+                self.last_status_message = fail_msg
+                self.append_log(fail_msg)
+                self._advance_history_cursor()
                 return True, True
 
         # 3. Captura Ao Vivo (Tempo Real)
@@ -883,6 +1698,15 @@ class ActiveWorker:
             filename = f"{stamp_str}_{now.microsecond}{pos_tag}.jpg"
             target_path = self.camera_folder / filename
 
+        safe_url = url
+        try:
+            parsed_live = urlparse(url)
+            if parsed_live.password:
+                safe_url = url.replace(f":{parsed_live.password}@", ":***@")
+        except Exception:
+            pass
+
+        live_bytes: Optional[bytes] = None
         is_rtsp = self.config.use_rtsp or url.lower().startswith("rtsp://")
         if is_rtsp:
             import cv2
@@ -890,12 +1714,19 @@ class ActiveWorker:
             try:
                 cap = cv2.VideoCapture(url)
                 if not cap.isOpened():
+                    self.append_log(f"⚠️ Tentativa ao vivo falhou (RTSP não abriu): {safe_url}")
                     return False, False
                 ret, frame = cap.read()
                 if not ret or frame is None:
+                    self.append_log(f"⚠️ Tentativa ao vivo falhou (sem frame RTSP): {safe_url}")
                     return False, False
-                cv2.imwrite(str(target_path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-            except Exception:
+                ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                if not ok:
+                    self.append_log(f"⚠️ Tentativa ao vivo falhou ao codificar JPEG de {safe_url}")
+                    return False, False
+                live_bytes = encoded.tobytes()
+            except Exception as exc:
+                self.append_log(f"⚠️ Tentativa ao vivo RTSP falhou ({safe_url}): {exc}")
                 return False, False
             finally:
                 if cap is not None:
@@ -905,32 +1736,101 @@ class ActiveWorker:
                 with httpx.Client(timeout=10.0, verify=False) as client:
                     resp = client.get(url)
                     resp.raise_for_status()
-                    if not resp.content:
+                    content_type = resp.headers.get("content-type", "").lower()
+                    if not resp.content or ("image" not in content_type and "octet-stream" not in content_type):
+                        self.append_log(f"⚠️ Tentativa ao vivo HTTP sem imagem ({safe_url} • Content-Type: {content_type or 'vazio'})")
                         return False, False
-                    target_path.write_bytes(resp.content)
-            except Exception:
+                    live_bytes = resp.content
+            except Exception as exc:
+                self.append_log(f"⚠️ Tentativa ao vivo HTTP falhou ({safe_url}): {exc}")
                 return False, False
+
+        save_status, detected_names = self._save_captured_bytes(target_path, live_bytes, crop_box=crop_box)
+        if save_status == "ignored_filter":
+            self.filtered_ignored_count += 1
+            expected_str = ", ".join(self.config.filter_labels or []) or "-"
+            found_str = ", ".join(detected_names) if detected_names else "nenhuma"
+            msg = f"⏭️ Frame ao vivo ignorado pelo filtro IA: esperado [{expected_str}], detectado [{found_str}]"
+            self.last_status_message = msg
+            self.append_log(msg)
+            return True, False
+        if save_status == "filter_error":
+            return False, False
+        if save_status != "saved":
+            self.append_log(f"⚠️ Snapshot ao vivo corrompido descartado: {filename}")
+            return False, False
 
         self.captured_count += 1
         self.last_capture_time = now.strftime("%H:%M:%S")
         self.append_log(f"📸 Foto salva: {filename}")
         return True, False
 
-    def _check_and_upload_batch(self) -> None:
-        """Verifica se há imagens suficientes para fechar um lote e enviar ao CVAT."""
-        images = sorted(
-            [p for p in self.camera_folder.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}],
+    def _check_and_upload_batch(self, flush_partial: bool = False) -> bool:
+        """
+        Verifica se há imagens válidas suficientes para fechar um lote e enviar ao CVAT.
+        Quando `flush_partial=True` (fim do período histórico), envia também lotes finais
+        menores que `images_per_task`.
+        """
+        for tmp_file in self.camera_folder.glob("*.tmp"):
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        candidates = sorted(
+            [p for p in self.camera_folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS],
             key=lambda p: p.name,
         )
 
-        total_local = len(images)
-        needed = self.config.images_per_task
+        needed = max(1, int(self.config.images_per_task))
+        if not candidates:
+            return True
+        if not flush_partial and len(candidates) < needed:
+            return True
 
-        if total_local < needed:
-            return
+        valid_images: List[Path] = []
+        removed_corrupt = 0
+        for p in candidates:
+            if is_valid_image_file(p):
+                valid_images.append(p)
+                if not flush_partial and len(valid_images) >= needed:
+                    break
+            else:
+                removed_corrupt += 1
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self.append_log(f"🗑️ Imagem corrompida/vazia removida localmente: {p.name}")
 
-        batch = images[:needed]
+        if not valid_images:
+            if removed_corrupt:
+                self.append_log(
+                    f"⏳ {removed_corrupt} imagem(ns) inválida(s) removida(s). Nenhuma imagem válida restante para envio."
+                )
+            return True
 
+        if not flush_partial and len(valid_images) < needed:
+            if removed_corrupt:
+                self.append_log(
+                    f"⏳ {removed_corrupt} imagem(ns) inválida(s) removida(s). Aguardando completar lote ({len(valid_images)}/{needed} válidas)."
+                )
+            return True
+
+        batches = [
+            valid_images[i : i + needed]
+            for i in range(0, len(valid_images), needed)
+            if flush_partial or len(valid_images[i : i + needed]) >= needed
+        ]
+
+        all_ok = True
+        for batch in batches:
+            if not self._upload_batch_to_cvat(batch, needed=needed, allow_partial_retry=flush_partial):
+                all_ok = False
+        return all_ok
+
+    def _upload_batch_to_cvat(self, batch: List[Path], needed: int, allow_partial_retry: bool = False) -> bool:
+        """Envia um lote de imagens para uma nova task no CVAT e aplica limpeza local se configurado."""
         def format_task_dt(stem_name: str) -> str:
             parts = stem_name.split("_")
             if len(parts) >= 2:
@@ -939,54 +1839,112 @@ class ActiveWorker:
                 return f"{d} {t}"
             return stem_name
 
-        first_dt = format_task_dt(batch[0].stem)
-        last_dt = format_task_dt(batch[-1].stem)
-        prefix = (getattr(self.config, "task_prefix", None) or "").strip() or self.config.cvat_project_name or self.config.camera_name
-        task_name = f"{prefix} | {first_dt} a {last_dt}"
+        current_batch = list(batch)
+        while current_batch:
+            first_dt = format_task_dt(current_batch[0].stem)
+            last_dt = format_task_dt(current_batch[-1].stem)
+            prefix = (getattr(self.config, "task_prefix", None) or "").strip() or self.config.cvat_project_name or self.config.camera_name
+            task_name = f"{prefix} | {first_dt} a {last_dt}"
 
-        self.append_log(f"📦 Lote completo atingido ({len(batch)} fotos). Criando task no CVAT: '{task_name}'...")
-
-        try:
-            settings = Settings.load()
-            with make_client(host=settings.host, credentials=(settings.username, settings.password)) as client:
-                if self.config.cvat_organization:
-                    client.organization_slug = self.config.cvat_organization
-
-                # Resolve projeto destino
-                project_id = self.config.cvat_project_id
-                if not project_id:
-                    # Busca ou cria projeto com nome especificado ou da camera
-                    target_name = self.config.cvat_project_name or self.config.camera_name
-                    matching = [p for p in client.projects.list() if p.name.casefold() == target_name.casefold()]
-                    if matching:
-                        project_id = int(matching[0].id)
-                    else:
-                        new_proj = client.projects.create(spec={"name": target_name})
-                        project_id = int(new_proj.id)
-                        self.append_log(f"📁 Novo projeto criado no CVAT: '{target_name}' (ID {project_id})")
-
-                # Cria a task
-                task = client.tasks.create(spec={"name": task_name, "project_id": project_id})
-                task.upload_data(
-                    resources=[str(p) for p in batch],
-                    resource_type=ResourceType.LOCAL,
-                    params={"image_quality": 100, "sorting_method": "predefined"},
+            if len(current_batch) < needed:
+                self.append_log(
+                    f"📦 Lote final ({len(current_batch)}/{needed} fotos). Criando task no CVAT: '{task_name}'..."
+                )
+            else:
+                self.append_log(
+                    f"📦 Lote completo atingido ({len(current_batch)} fotos). Criando task no CVAT: '{task_name}'..."
                 )
 
-                self.tasks_created += 1
-                self.append_log(f"✅ Task criada com sucesso no CVAT (ID {task.id}) com {len(batch)} imagens!")
+            created_task = None
+            try:
+                settings = Settings.load()
+                with make_client(host=settings.host, credentials=(settings.username, settings.password)) as client:
+                    if self.config.cvat_organization:
+                        client.organization_slug = self.config.cvat_organization
 
-                # Limpeza automatica das imagens do lote se configurado
-                if self.config.auto_remove:
-                    for p in batch:
+                    # Resolve projeto destino
+                    project_id = self.config.cvat_project_id
+                    if not project_id:
+                        # Busca ou cria projeto com nome especificado ou da camera
+                        target_name = self.config.cvat_project_name or self.config.camera_name
+                        matching = [p for p in client.projects.list() if p.name.casefold() == target_name.casefold()]
+                        if matching:
+                            project_id = int(matching[0].id)
+                        else:
+                            new_proj = client.projects.create(spec={"name": target_name})
+                            project_id = int(new_proj.id)
+                            self.append_log(f"📁 Novo projeto criado no CVAT: '{target_name}' (ID {project_id})")
+
+                    # Garante que client.organization_slug corresponda à organização real do projeto destino
+                    try:
+                        proj_obj = client.projects.retrieve(project_id)
+                        proj_org = getattr(proj_obj, "organization", None)
+                        if proj_org is None:
+                            client.organization_slug = ""
+                        elif isinstance(proj_org, int) and not isinstance(proj_org, bool):
+                            for org in client.organizations.list():
+                                if getattr(org, "id", None) == proj_org and isinstance(getattr(org, "slug", None), str):
+                                    client.organization_slug = org.slug
+                                    break
+                        elif isinstance(proj_org, str):
+                            client.organization_slug = proj_org
+                        elif isinstance(getattr(proj_org, "slug", None), str):
+                            client.organization_slug = proj_org.slug
+                    except Exception:
+                        pass
+
+                    # Cria a task
+                    created_task = client.tasks.create(spec={"name": task_name, "project_id": project_id})
+                    created_task.upload_data(
+                        resources=[str(p) for p in current_batch],
+                        resource_type=ResourceType.LOCAL,
+                        params={"image_quality": 100, "sorting_method": "predefined"},
+                    )
+
+                    self.tasks_created += 1
+                    self.append_log(
+                        f"✅ Task criada com sucesso no CVAT (ID {created_task.id}) com {len(current_batch)} imagens!"
+                    )
+
+                    # Limpeza automatica das imagens do lote se configurado
+                    if self.config.auto_remove:
+                        for p in current_batch:
+                            try:
+                                p.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                        self.append_log(
+                            f"🧹 {len(current_batch)} imagens locais removidas após confirmação no CVAT."
+                        )
+                    return True
+
+            except Exception as exc:
+                if created_task is not None:
+                    try:
+                        created_task.remove()
+                        self.append_log(f"🧹 Task órfã removida no CVAT após falha no upload (ID {created_task.id}).")
+                    except Exception:
+                        pass
+
+                bad_files = _extract_rejected_image_paths(str(exc), current_batch)
+                if bad_files:
+                    for bad_path in bad_files:
                         try:
-                            p.unlink(missing_ok=True)
+                            bad_path.unlink(missing_ok=True)
                         except Exception:
                             pass
-                    self.append_log(f"🧹 {len(batch)} imagens locais removidas após confirmação no CVAT.")
+                        self.append_log(f"🗑️ Imagem rejeitada pelo CVAT removida localmente: {bad_path.name}")
+                    current_batch = [p for p in current_batch if p not in bad_files]
+                    if allow_partial_retry and current_batch:
+                        continue
+                    if allow_partial_retry and not current_batch:
+                        return True
+                    return False
 
-        except Exception as exc:
-            self.append_log(f"⚠️ Falha no envio ao CVAT: {exc}. As imagens serão mantidas localmente para nova tentativa.")
+                self.append_log(f"⚠️ Falha no envio ao CVAT: {exc}. As imagens válidas serão mantidas para nova tentativa.")
+                return False
+
+        return True
 
     def to_dict(self) -> Dict[str, Any]:
         host_display = self.config.digifort_host
@@ -1000,6 +1958,12 @@ class ActiveWorker:
         prog = self.get_history_progress()
         curr_rec_time = self.get_current_recording_time_display()
 
+        c_min, c_sec = resolve_clock_multiples(
+            self.config.interval_seconds,
+            getattr(self.config, "clock_minutes", None),
+            getattr(self.config, "clock_seconds", None),
+        )
+
         return {
             "id": self.config.id,
             "camera_name": self.config.camera_name,
@@ -1011,6 +1975,9 @@ class ActiveWorker:
             "cvat_organization": self.config.cvat_organization,
             "task_prefix": getattr(self.config, "task_prefix", ""),
             "interval_seconds": self.config.interval_seconds,
+            "interval_mode": getattr(self.config, "interval_mode", "fixed"),
+            "clock_minutes": c_min,
+            "clock_seconds": c_sec,
             "images_per_task": self.config.images_per_task,
             "auto_remove": self.config.auto_remove,
             "ptz_pan": self.config.ptz_pan,
@@ -1022,6 +1989,16 @@ class ActiveWorker:
             "capture_mode": self.config.capture_mode,
             "start_date": self.config.start_date,
             "end_date": self.config.end_date,
+            "crop_enabled": bool(getattr(self.config, "crop_enabled", False)),
+            "crop_x": getattr(self.config, "crop_x", None),
+            "crop_y": getattr(self.config, "crop_y", None),
+            "crop_width": getattr(self.config, "crop_width", None),
+            "crop_height": getattr(self.config, "crop_height", None),
+            "model_filter_enabled": bool(getattr(self.config, "model_filter_enabled", False)),
+            "filter_model_checkpoint": getattr(self.config, "filter_model_checkpoint", "") or "",
+            "filter_labels": list(getattr(self.config, "filter_labels", []) or []),
+            "filter_confidence": float(getattr(self.config, "filter_confidence", 0.50) or 0.50),
+            "filtered_ignored_count": self.filtered_ignored_count,
             "sync_pipeline": self.config.sync_pipeline,
             "auto_start": getattr(self.config, "auto_start", True),
             "status": self.status,
@@ -1035,7 +2012,7 @@ class ActiveWorker:
             "tasks_created": self.tasks_created,
             "last_capture_time": self.last_capture_time,
             "next_capture_time": self.next_capture_time,
-            "logs": list(self.logs)[-15:],
+            "logs": list(self.logs)[-30:],
             "created_at": self.config.created_at,
         }
 
@@ -1045,7 +2022,7 @@ class AcquisitionManager:
 
     def __init__(self):
         self._workers: Dict[str, ActiveWorker] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.load_workers()
 
     def load_workers(self) -> None:
@@ -1055,16 +2032,19 @@ class AcquisitionManager:
             data = json.loads(WORKERS_FILE.read_text(encoding="utf-8"))
             for item in data:
                 cfg = AcquisitionWorkerConfig(**item)
-                worker = ActiveWorker(cfg, is_new=False)
+                worker = ActiveWorker(cfg, is_new=False, on_state_change=self.save_workers)
                 self._workers[cfg.id] = worker
         except Exception as exc:
             logger.error(f"Erro ao carregar workers de aquisicao: {exc}")
 
     def save_workers(self) -> None:
         try:
-            data = [asdict(w.config) for w in self._workers.values()]
+            with self._lock:
+                data = [asdict(w.config) for w in self._workers.values()]
             WORKERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            WORKERS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp_path = WORKERS_FILE.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp_path.replace(WORKERS_FILE)
         except Exception as exc:
             logger.error(f"Erro ao salvar workers de aquisicao: {exc}")
 
@@ -1110,7 +2090,7 @@ class AcquisitionManager:
             cam_folder.mkdir(parents=True, exist_ok=True)
 
             config.auto_start = auto_start
-            worker = ActiveWorker(config, is_new=True)
+            worker = ActiveWorker(config, is_new=True, on_state_change=self.save_workers)
             self._workers[config.id] = worker
             self.save_workers()
             if auto_start:

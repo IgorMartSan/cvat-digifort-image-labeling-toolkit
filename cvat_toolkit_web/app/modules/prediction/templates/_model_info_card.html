@@ -12,6 +12,11 @@
                 💾 best.pt ({{ m.size_mb or m.weights_size_mb }} MB)
             </span>
             {% endif %}
+            {% if m.treatment and m.treatment.crop_enabled %}
+            <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle font-monospace">
+                ✂️ Treinado com Recorte: {{ m.treatment.crop_width }}×{{ m.treatment.crop_height }}px (X={{ m.treatment.crop_x }}, Y={{ m.treatment.crop_y }})
+            </span>
+            {% endif %}
         </div>
         <div>
             <button type="button" class="btn btn-sm btn-outline-secondary py-1 px-2 d-flex align-items-center gap-1"

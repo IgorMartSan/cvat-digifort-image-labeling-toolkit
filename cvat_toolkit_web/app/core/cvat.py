@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 from cvat_sdk import Client
 from cvat_sdk.api_client import Configuration
@@ -192,12 +193,60 @@ def task_is_completed(task: Any) -> Tuple[bool, str]:
     return info["completed"], info["state"]
 
 
+def _summarize_task_annotations(
+    task: Any,
+    project_labels: Dict[int, str],
+    deleted_frames: set,
+    active_size: int,
+) -> Dict[str, Any]:
+    """Conta anotações por classe e frames sem marcação em frames ativos da task."""
+    class_counts: Counter = Counter()
+    annotated_frames: set = set()
+    try:
+        annotations = task.get_annotations()
+        shapes = annotations.get("shapes", []) if isinstance(annotations, dict) else (getattr(annotations, "shapes", []) or [])
+        for shape in shapes:
+            is_dict = isinstance(shape, dict)
+            frame_idx = int(shape.get("frame", 0) if is_dict else getattr(shape, "frame", 0))
+            if frame_idx in deleted_frames:
+                continue
+            label_id = shape.get("label_id") if is_dict else getattr(shape, "label_id", None)
+            try:
+                lbl_name = project_labels.get(int(label_id), "Sem Classe") if label_id is not None else "Sem Classe"
+            except (TypeError, ValueError):
+                lbl_name = "Sem Classe"
+            class_counts[lbl_name] += 1
+            annotated_frames.add(frame_idx)
+    except Exception:
+        return {
+            "class_counts": {},
+            "total_labels": 0,
+            "annotated_images_count": 0,
+            "empty_images_count": active_size,
+        }
+
+    ordered_counts = dict(sorted(class_counts.items(), key=lambda item: (-item[1], item[0].lower())))
+    annotated_count = min(active_size, len(annotated_frames)) if active_size > 0 else len(annotated_frames)
+    empty_count = max(0, active_size - annotated_count)
+    return {
+        "class_counts": ordered_counts,
+        "total_labels": int(sum(ordered_counts.values())),
+        "annotated_images_count": int(annotated_count),
+        "empty_images_count": int(empty_count),
+    }
+
+
 def get_project_tasks_summary(project_id: int) -> List[Dict[str, Any]]:
     """
-    Retorna as tarefas de um projeto com status dos jobs e contagem de imagens ativas (descontando deletadas).
+    Retorna as tarefas de um projeto com status dos jobs, contagem de imagens ativas e labels por classe.
     """
     with get_cvat_client() as client:
         project = client.projects.retrieve(project_id)
+        try:
+            project_labels = {int(lbl.id): str(lbl.name) for lbl in (project.get_labels() or [])}
+        except Exception:
+            project_labels = {}
+
         tasks_data = []
         for task in project.get_tasks():
             info = inspect_task_workflow(task)
@@ -207,8 +256,10 @@ def get_project_tasks_summary(project_id: int) -> List[Dict[str, Any]]:
             if isinstance(meta, dict):
                 size = meta.get("size", 0)
                 deleted_frames = meta.get("deleted_frames", []) or []
-            deleted_count = len(deleted_frames)
+            deleted_set = set(deleted_frames)
+            deleted_count = len(deleted_set)
             active_size = max(0, int(size) - deleted_count)
+            ann_summary = _summarize_task_annotations(task, project_labels, deleted_set, active_size)
             tasks_data.append({
                 "id": int(task.id),
                 "name": str(task.name),
@@ -221,6 +272,7 @@ def get_project_tasks_summary(project_id: int) -> List[Dict[str, Any]]:
                 "images_count": active_size,
                 "total_size": int(size),
                 "deleted_count": deleted_count,
+                **ann_summary,
             })
         return sorted(tasks_data, key=lambda x: x["id"])
 

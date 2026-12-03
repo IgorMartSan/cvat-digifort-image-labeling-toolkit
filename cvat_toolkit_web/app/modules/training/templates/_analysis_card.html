@@ -3,14 +3,161 @@
     {% for tid in task_ids %}
     <input type="hidden" name="task_ids" value="{{ tid }}">
     {% endfor %}
+    <input type="hidden" name="treatment_reference_source" id="treatment_reference_source" value="cvat">
 
     <!-- ===================================================================
-         ETAPA 3: ESCOLHA DO FRAMEWORK
+         ETAPA 3: TRATAMENTO DA IMAGEM (Recorte / ROI)
          =================================================================== -->
     <div class="card-neutral mb-4" id="step-3-card">
         <div class="card-header-clean d-flex justify-content-between align-items-center flex-wrap gap-2">
             <div class="d-flex align-items-center">
                 <span class="step-header-tag">3</span>
+                <span class="fw-bold">Tratamento da Imagem</span>
+            </div>
+            <span class="badge-clean-neutral">Tarefas Selecionadas: {{ task_ids | join(', ') }}</span>
+        </div>
+        <div class="p-3">
+            <p class="text-muted small mb-3">
+                Configure modificações aplicadas <strong>na hora do treinamento</strong> (como recorte de área específica / ROI) sem alterar ou duplicar as imagens originais do CVAT.
+            </p>
+
+            <!-- Recorte de Área Específica (Crop / ROI) -->
+            <div class="p-3 bg-light rounded border" id="crop-feature-card">
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" name="crop_enabled" id="crop_enabled" value="true" onchange="onCropEnabledToggle()">
+                    <label class="form-check-label fw-bold small text-dark cursor-pointer" for="crop_enabled">
+                        ✂️ Recortar Área Específica da Imagem no Treinamento (Opcional)
+                    </label>
+                </div>
+                <div class="text-muted small mt-1 ps-4">
+                    Define uma dimensão fixa (ex: 640×640) e uma posição inicial (X, Y). Durante o treino, as imagens são recortadas e as anotações (caixas e polígonos) são ajustadas automaticamente para treinar um modelo mais próximo — o posicionamento fica salvo junto ao modelo.
+                </div>
+
+                <div id="crop-config-panel" class="mt-3 pt-3 border-top" style="display: none;">
+                    <input type="hidden" name="crop_width" id="crop_width" value="640">
+                    <input type="hidden" name="crop_height" id="crop_height" value="640">
+                    <input type="hidden" name="crop_x" id="crop_x" value="0">
+                    <input type="hidden" name="crop_y" id="crop_y" value="0">
+
+                    <!-- Seletor de Imagem de Exemplo (CVAT, Câmera do Projeto ou Upload) -->
+                    <div class="p-3 bg-white rounded border mb-3">
+                        <span class="small fw-bold text-dark d-block mb-2">📷 Imagem de Referência para Posicionar o Recorte</span>
+                        <div class="row g-2 align-items-end">
+                            <div class="col-md-4">
+                                <label class="form-label small text-muted mb-1">1. Tarefa do CVAT (Frame de exemplo):</label>
+                                <div class="input-group input-group-sm">
+                                    <select class="form-select form-select-sm" id="ref-cvat-task-select">
+                                        {% for tid in task_ids %}
+                                        <option value="{{ tid }}">Tarefa CVAT #{{ tid }}</option>
+                                        {% endfor %}
+                                    </select>
+                                    <button type="button" class="btn btn-outline-secondary" onclick="loadCvatSampleFrame(true)" title="Próximo frame da tarefa">🔄 Frame</button>
+                                </div>
+                            </div>
+                            <div class="col-md-5">
+                                <label class="form-label small text-muted mb-1">2. Ou Câmera do Projeto:</label>
+                                <div class="input-group input-group-sm">
+                                    <select class="form-select form-select-sm" id="ref-camera-select" onchange="onRefCameraSelectChange()">
+                                        <option value="">-- Selecionar câmera cadastrada --</option>
+                                        {% for cam in camera_sources %}
+                                        <option value="{{ cam.url }}"
+                                                data-cam-name="{{ cam.camera_name }}"
+                                                data-crop-enabled="{{ 'true' if cam.crop_enabled else 'false' }}"
+                                                data-crop-x="{{ cam.crop_x or 0 }}"
+                                                data-crop-y="{{ cam.crop_y or 0 }}"
+                                                data-crop-w="{{ cam.crop_width or '' }}"
+                                                data-crop-h="{{ cam.crop_height or '' }}">
+                                            {{ cam.label }}
+                                        </option>
+                                        {% endfor %}
+                                    </select>
+                                    <button type="button" class="btn btn-outline-primary" id="btn-capture-project-cam" onclick="loadCameraSampleFrame()">📷 Capturar</button>
+                                </div>
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label small text-muted mb-1">3. Ou escolher arquivo:</label>
+                                <input type="file" class="form-control form-control-sm" id="ref-upload-input" accept="image/*" onchange="loadUploadedSampleFrame(this)">
+                            </div>
+                        </div>
+                        <div class="small text-muted mt-2 font-monospace" id="ref-source-status">
+                            Fonte ativa: Frame da Tarefa CVAT (será carregado ao abrir o modal ou visualizar).
+                        </div>
+                    </div>
+
+                    <div class="p-3 bg-white rounded border">
+                        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
+                            <div>
+                                <span class="small fw-bold text-dark d-block">Configuração Visual na Imagem</span>
+                                <span class="text-muted small" style="font-size: 0.78rem;">
+                                    Abra o modal para escolher as dimensões (ex: 640×640) e posicionar o quadrado sobre a imagem. Os valores ficam registrados abaixo e salvos com o modelo.
+                                </span>
+                            </div>
+                            <button type="button" class="btn btn-sm btn-primary px-3" id="btn-open-crop-modal" onclick="openCropModal()">
+                                📐 Configurar &amp; Posicionar Recorte
+                            </button>
+                        </div>
+
+                        <div class="mt-2">
+                            <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle px-2 py-1 d-inline-block" id="crop-status-badge">
+                                ⏳ Clique em "Configurar &amp; Posicionar Recorte" para definir no modal
+                            </span>
+                        </div>
+
+                        <!-- Resumo Somente-Leitura após Registro no Modal -->
+                        <div id="crop-registered-summary" class="mt-3 p-2 bg-light rounded border font-monospace small" style="display: none;">
+                            <div class="row g-2 align-items-center">
+                                <div class="col-sm-6">
+                                    <span class="text-muted d-block" style="font-size: 0.72rem;">Dimensão Registrada (Largura × Altura):</span>
+                                    <span class="fw-bold text-primary" id="crop-reg-size">640 × 640 px</span>
+                                </div>
+                                <div class="col-sm-6">
+                                    <span class="text-muted d-block" style="font-size: 0.72rem;">Posição Inicial Registrada (X, Y):</span>
+                                    <span class="fw-bold text-success" id="crop-reg-pos">X = 0 px, Y = 0 px</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-4 pt-3 border-top">
+                <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-1" onclick="showTrainingStep(2)">
+                    <span>⬅</span> Voltar
+                </button>
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <button type="button" class="btn btn-outline-primary px-3" id="btn-preview-treatment-result" onclick="previewTreatmentResult()">
+                        👁️ Visualizar Resultado
+                    </button>
+                    <button type="button" class="btn-primary-dark d-flex align-items-center gap-2" onclick="showTrainingStep(4)">
+                        <span>Próximo</span>
+                        <span>➔</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Visualização do Resultado Final do Tratamento -->
+            <div id="treatment-result-box" class="mt-3 p-3 border rounded bg-white" style="display: none;">
+                <div class="d-flex align-items-center justify-content-between mb-2 flex-wrap gap-2">
+                    <span class="fw-bold small text-dark d-flex align-items-center gap-2">
+                        <span>🖼️</span> Resultado Final do Tratamento
+                    </span>
+                    <div class="d-flex align-items-center gap-1 flex-wrap" id="treatment-result-badges"></div>
+                </div>
+                <div class="text-center bg-dark p-2 rounded">
+                    <canvas id="treatment-result-canvas" class="img-fluid rounded border" style="max-height: 400px; max-width: 100%;"></canvas>
+                </div>
+                <div class="small text-muted font-monospace mt-2" id="treatment-result-meta"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===================================================================
+         ETAPA 4: ESCOLHA DO FRAMEWORK
+         =================================================================== -->
+    <div class="card-neutral mb-4" id="step-4-card" style="display: none;">
+        <div class="card-header-clean d-flex justify-content-between align-items-center flex-wrap gap-2">
+            <div class="d-flex align-items-center">
+                <span class="step-header-tag">4</span>
                 <span class="fw-bold">Escolha do Framework</span>
             </div>
             <span class="badge-clean-neutral">Tarefas Selecionadas: {{ task_ids | join(', ') }}</span>
@@ -37,10 +184,10 @@
             </div>
 
             <div class="d-flex justify-content-between align-items-center pt-3 border-top flex-wrap gap-2">
-                <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-1" onclick="showTrainingStep(2)">
+                <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-1" onclick="showTrainingStep(3)">
                     <span>⬅</span> Voltar
                 </button>
-                <button type="button" class="btn-primary-dark d-flex align-items-center gap-2" onclick="showTrainingStep(4)">
+                <button type="button" class="btn-primary-dark d-flex align-items-center gap-2" onclick="showTrainingStep(5)">
                     <span>Próximo</span>
                     <span>➔</span>
                 </button>
@@ -49,12 +196,12 @@
     </div>
 
     <!-- ===================================================================
-         ETAPA 4: CONFIGURAÇÃO DO FRAMEWORK (Aparece após confirmar Etapa 3)
+         ETAPA 5: CONFIGURAÇÃO DO FRAMEWORK (Aparece após confirmar Etapa 4)
          =================================================================== -->
-    <div class="card-neutral mb-4" id="step-4-card" style="display: none;">
+    <div class="card-neutral mb-4" id="step-5-card" style="display: none;">
         <div class="card-header-clean d-flex justify-content-between align-items-center flex-wrap gap-2">
             <div class="d-flex align-items-center">
-                <span class="step-header-tag">4</span>
+                <span class="step-header-tag">5</span>
                 <span class="fw-bold">Configuração do Framework</span>
             </div>
         </div>
@@ -450,7 +597,14 @@
                     <!-- Resolução -->
                     <div class="col-md-3">
                         <label class="form-label small fw-semibold">Resolução (imgsz)</label>
-                        <input type="number" class="form-control" name="image_size" value="640" step="32" min="64">
+                        <select class="form-select form-select-sm mb-1" name="resolution_mode" id="resolution_mode" onchange="onResolutionModeChange()">
+                            <option value="custom" selected>Personalizada (px)</option>
+                            <option value="native">📐 Tamanho Normal da Imagem</option>
+                        </select>
+                        <input type="number" class="form-control form-control-sm" name="image_size" id="train-image-size" value="640" step="32" min="64">
+                        <div class="form-text text-primary fw-semibold" id="native-resolution-hint" style="display: none; font-size: 0.73rem;">
+                            Usa o tamanho normal real da imagem/recorte (<code>rect=True</code>).
+                        </div>
                     </div>
 
                     <!-- Device -->
@@ -466,10 +620,10 @@
             </div>
 
             <div class="d-flex justify-content-between align-items-center pt-3 border-top mt-3 flex-wrap gap-2">
-                <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-1" onclick="showTrainingStep(3)">
+                <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-1" onclick="showTrainingStep(4)">
                     <span>⬅</span> Voltar
                 </button>
-                <button type="button" class="btn-primary-dark d-flex align-items-center gap-2" onclick="showTrainingStep(5)">
+                <button type="button" class="btn-primary-dark d-flex align-items-center gap-2" onclick="showTrainingStep(6)">
                     <span>Próximo</span>
                     <span>➔</span>
                 </button>
@@ -479,12 +633,12 @@
     </div>
 
     <!-- ===================================================================
-         ETAPA 5: TREINAMENTO (Aparece após confirmar Etapa 4)
+         ETAPA 6: TREINAMENTO (Aparece após confirmar Etapa 5)
          =================================================================== -->
-    <div class="card-neutral mb-4" id="step-5-card" style="display: none;">
+    <div class="card-neutral mb-4" id="step-6-card" style="display: none;">
         <div class="card-header-clean d-flex justify-content-between align-items-center flex-wrap gap-2">
             <div class="d-flex align-items-center">
-                <span class="step-header-tag">5</span>
+                <span class="step-header-tag">6</span>
                 <span class="fw-bold">Iniciar Treinamento</span>
             </div>
             <span class="badge bg-success-subtle text-success border border-success-subtle">Configuração Concluída</span>
@@ -522,6 +676,34 @@
                     <div class="col-md-3">
                         <span class="text-muted">Dispositivo:</span> <strong id="summary-device" class="text-dark">Auto (GPU/CPU)</strong>
                     </div>
+                    <div class="col-12 pt-1 border-top mt-1">
+                        <span class="text-muted">Tratamento (ROI):</span> <strong id="summary-treatment" class="text-dark">Original (Sem Recorte)</strong>
+                    </div>
+                    <div class="col-12 pt-2 border-top mt-1" id="summary-dataset-breakdown">
+                        <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                            <span class="text-muted">Resumo do Dataset:</span>
+                            <span class="badge bg-primary-subtle text-primary border border-primary-subtle" id="summary-dataset-images-badge">
+                                {{ stats.annotated_images }} imagem(ns) anotada(s)
+                            </span>
+                            <span class="badge border {% if stats.empty_images > 0 %}bg-warning-subtle text-warning-emphasis border-warning-subtle{% else %}bg-success-subtle text-success border-success-subtle{% endif %}" id="summary-dataset-empty-badge">
+                                Sem classe / vazias: <strong>{{ stats.empty_images }}</strong> foto(s) de {{ stats.total_images }}
+                            </span>
+                            <span class="badge bg-light text-dark border">
+                                Anotações: <strong>{{ stats.rectangles + stats.polygons }}</strong> ({{ stats.rectangles }} retângulos / {{ stats.polygons }} polígonos)
+                            </span>
+                        </div>
+                        <div class="d-flex flex-wrap align-items-center gap-1">
+                            <span class="text-muted me-1">Labels por Classe:</span>
+                            {% for label, count in stats.labels.items() %}
+                            <span class="badge bg-secondary-subtle text-dark border">
+                                {{ label }}: <strong>{{ count }}</strong>
+                            </span>
+                            {% endfor %}
+                            {% if not stats.labels %}
+                            <span class="badge bg-light text-muted border">0 labels</span>
+                            {% endif %}
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -531,7 +713,7 @@
             </div>
 
             <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 pt-2 border-top">
-                <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-1" onclick="showTrainingStep(4)">
+                <button type="button" class="btn btn-outline-secondary d-flex align-items-center gap-1" onclick="showTrainingStep(5)">
                     <span>⬅</span> Voltar
                 </button>
                 <button type="submit" class="btn-primary-dark d-flex align-items-center gap-2 px-4 py-2" id="start-train-btn">
@@ -544,10 +726,627 @@
 
 </form>
 
+<!-- Modal Interativo para Posicionamento do Recorte (ROI) no Treinamento -->
+<div class="modal fade" id="cropPositionModal" tabindex="-1" aria-labelledby="cropPositionModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header py-2 px-3 bg-light">
+                <div>
+                    <h6 class="modal-title fw-bold mb-0" id="cropPositionModalLabel">
+                        ✂️ Posicionar Área de Recorte para o Treinamento
+                    </h6>
+                    <span class="text-muted small font-monospace" id="crop-modal-meta">Resolução: -</span>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+            </div>
+            <div class="modal-body p-3">
+                <div class="alert alert-warning py-1 px-2 small mb-2" id="crop-modal-size-warning" style="display: none;"></div>
+                <div class="row g-3 align-items-start">
+                    <div class="col-lg-8 text-center bg-dark rounded p-2">
+                        <div id="crop-stage" style="position: relative; display: inline-block; overflow: hidden; line-height: 0; user-select: none; touch-action: none; cursor: crosshair; max-width: 100%;">
+                            <img id="crop-modal-img" src="" alt="Imagem de Referência" style="max-width: 100%; max-height: 62vh; display: block; pointer-events: none;">
+                            <div id="crop-box-overlay" style="position: absolute; left: 0; top: 0; width: 100px; height: 100px; border: 2px solid #00e5ff; box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55); cursor: move; box-sizing: border-box;">
+                                <span id="crop-box-label" class="badge bg-info text-dark font-monospace" style="position: absolute; left: 4px; top: 4px; font-size: 0.7rem; pointer-events: none; opacity: 0.92;">
+                                    640×640 (0, 0)
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-lg-4">
+                        <div class="p-2 bg-light rounded border mb-2">
+                            <span class="small fw-bold text-dark d-block mb-1">1. Dimensões do Recorte (Largura × Altura):</span>
+                            <div class="d-flex flex-wrap gap-1 mb-2">
+                                <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2 small fw-semibold crop-preset-btn" data-preset="640x640" onclick="applyModalCropPreset(640, 640)">640×640 (YOLO)</button>
+                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small crop-preset-btn" data-preset="1280x1280" onclick="applyModalCropPreset(1280, 1280)">1280×1280</button>
+                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small crop-preset-btn" data-preset="1280x720" onclick="applyModalCropPreset(1280, 720)">1280×720 (HD)</button>
+                                <button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2 small crop-preset-btn" data-preset="800x600" onclick="applyModalCropPreset(800, 600)">800×600</button>
+                            </div>
+                            <div class="row g-2">
+                                <div class="col-6">
+                                    <label for="modal_crop_width" class="form-label small text-muted mb-0">Largura (px):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_width" value="640" min="16" oninput="onModalDimensionInput()">
+                                </div>
+                                <div class="col-6">
+                                    <label for="modal_crop_height" class="form-label small text-muted mb-0">Altura (px):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_height" value="640" min="16" oninput="onModalDimensionInput()">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="p-2 bg-light rounded border mb-2">
+                            <span class="small fw-bold text-dark d-block mb-1">2. Coordenadas Iniciais (px):</span>
+                            <div class="row g-2 mb-2">
+                                <div class="col-6">
+                                    <label for="modal_crop_x" class="form-label small text-muted mb-0">Início X (esq):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_x" value="0" min="0" oninput="onModalCoordInput()">
+                                </div>
+                                <div class="col-6">
+                                    <label for="modal_crop_y" class="form-label small text-muted mb-0">Início Y (topo):</label>
+                                    <input type="number" class="form-control form-control-sm font-monospace" id="modal_crop_y" value="0" min="0" oninput="onModalCoordInput()">
+                                </div>
+                            </div>
+                            <div class="d-flex gap-1 mb-1">
+                                <button type="button" class="btn btn-xs btn-outline-secondary flex-fill py-1" onclick="centerCropBox()">
+                                    🎯 Centralizar
+                                </button>
+                                <button type="button" class="btn btn-xs btn-outline-secondary flex-fill py-1" onclick="loadCvatSampleFrame(true).then(() => syncModalImage())">
+                                    🔄 Outro Frame CVAT
+                                </button>
+                            </div>
+                            <div class="text-muted small" style="font-size: 0.72rem;">
+                                Arraste o quadrado, clique na imagem ou use as setas (<code>Shift</code> = 10px).
+                            </div>
+                        </div>
+
+                        <div class="p-2 bg-light rounded border">
+                            <span class="small fw-bold text-dark d-block mb-1">Preview do Recorte no Treino:</span>
+                            <div class="bg-dark rounded p-1 text-center">
+                                <canvas id="crop-modal-preview-canvas" width="220" height="220" style="max-width: 100%; max-height: 180px; border-radius: 4px;"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer py-2 px-3 bg-light">
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+                <button type="button" class="btn btn-sm btn-primary px-3" id="btn-confirm-crop-pos" onclick="confirmCropPosition()">
+                    ✅ Registrar Recorte
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script>
     let currentModelFamily = 'yolo26';
     let selectedModelChoice = 'yolo26n';
     let trainAllImages = false;
+
+    // Estado da Etapa 3: Tratamento / Recorte
+    let lastSampleDataUrl = '';
+    let lastSampleWidth = 0;
+    let lastSampleHeight = 0;
+    let cvatFrameIndex = -1;
+    let cropPositionConfirmed = false;
+    let modalCropX = 0;
+    let modalCropY = 0;
+    const TRAINING_PROJECT_ID = {{ project_id }};
+    const TRAINING_TASK_IDS = {{ task_ids|tojson|safe }};
+
+    function getCropDimensions() {
+        const w = Math.max(16, parseInt(document.getElementById('crop_width')?.value || '640', 10) || 640);
+        const h = Math.max(16, parseInt(document.getElementById('crop_height')?.value || '640', 10) || 640);
+        return { w, h };
+    }
+
+    function getModalCropDimensions() {
+        const rawW = parseInt(document.getElementById('modal_crop_width')?.value || '', 10);
+        const rawH = parseInt(document.getElementById('modal_crop_height')?.value || '', 10);
+        const fallback = getCropDimensions();
+        return {
+            w: isNaN(rawW) ? fallback.w : Math.max(16, rawW),
+            h: isNaN(rawH) ? fallback.h : Math.max(16, rawH),
+        };
+    }
+
+    function syncModalPresetButtons(w, h) {
+        const key = `${w}x${h}`;
+        document.querySelectorAll('.crop-preset-btn').forEach(b => {
+            const match = b.getAttribute('data-preset') === key;
+            b.classList.toggle('btn-outline-primary', match);
+            b.classList.toggle('fw-semibold', match);
+            b.classList.toggle('btn-outline-secondary', !match);
+        });
+    }
+
+    function updateCropStatusBadge() {
+        const badge = document.getElementById('crop-status-badge');
+        const regBox = document.getElementById('crop-registered-summary');
+        const regSize = document.getElementById('crop-reg-size');
+        const regPos = document.getElementById('crop-reg-pos');
+        const btnOpen = document.getElementById('btn-open-crop-modal');
+        const { w, h } = getCropDimensions();
+        const x = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+        const y = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+
+        if (badge) {
+            if (cropPositionConfirmed) {
+                badge.className = 'badge bg-success-subtle text-success border border-success-subtle px-2 py-1 d-inline-block';
+                badge.innerText = `✅ Recorte registrado: ${w}×${h}px em (X=${x}, Y=${y})`;
+            } else {
+                badge.className = 'badge bg-warning-subtle text-warning-emphasis border border-warning-subtle px-2 py-1 d-inline-block';
+                badge.innerText = '⏳ Clique em "Configurar & Posicionar Recorte" para definir no modal';
+            }
+        }
+        if (regBox) regBox.style.display = cropPositionConfirmed ? 'block' : 'none';
+        if (regSize) regSize.innerText = `${w} × ${h} px`;
+        if (regPos) regPos.innerText = `X = ${x} px, Y = ${y} px`;
+        if (btnOpen && !btnOpen.disabled) {
+            btnOpen.innerHTML = cropPositionConfirmed
+                ? '✏️ Alterar Recorte no Modal'
+                : '📐 Configurar &amp; Posicionar Recorte';
+        }
+    }
+
+    function onCropEnabledToggle() {
+        const enabled = !!document.getElementById('crop_enabled')?.checked;
+        const panel = document.getElementById('crop-config-panel');
+        if (panel) panel.style.display = enabled ? 'block' : 'none';
+        updateCropStatusBadge();
+        if (typeof saveCurrentConfigToMemory === 'function') saveCurrentConfigToMemory();
+        if (document.getElementById('treatment-result-box')?.style.display !== 'none') {
+            renderTreatmentResultImage(false);
+        }
+    }
+
+    window.restoreTreatmentState = function(cfg) {
+        cropPositionConfirmed = !!cfg.crop_confirmed;
+        const panel = document.getElementById('crop-config-panel');
+        if (panel) panel.style.display = cfg.crop_enabled ? 'block' : 'none';
+        const refInput = document.getElementById('treatment_reference_source');
+        if (refInput && cfg.treatment_reference_source) refInput.value = cfg.treatment_reference_source;
+        updateCropStatusBadge();
+    };
+
+    function setSampleImage(dataUrl, width, height, sourceCode, statusLabel) {
+        lastSampleDataUrl = dataUrl;
+        lastSampleWidth = width || 0;
+        lastSampleHeight = height || 0;
+        const refEl = document.getElementById('treatment_reference_source');
+        if (refEl) refEl.value = sourceCode;
+        const stEl = document.getElementById('ref-source-status');
+        if (stEl) stEl.innerText = statusLabel;
+    }
+
+    async function loadCvatSampleFrame(advance = false) {
+        const taskSelect = document.getElementById('ref-cvat-task-select');
+        const taskId = taskSelect ? parseInt(taskSelect.value, 10) : (TRAINING_TASK_IDS[0] || 0);
+        if (!taskId) return false;
+
+        cvatFrameIndex = advance ? (cvatFrameIndex + 1) : Math.max(0, cvatFrameIndex);
+        const stEl = document.getElementById('ref-source-status');
+        if (stEl) stEl.innerText = `⏳ Carregando frame da Tarefa CVAT #${taskId}...`;
+
+        const url = `/training/sample-frame?project_id=${TRAINING_PROJECT_ID}&task_id=${taskId}&task_ids=${TRAINING_TASK_IDS.join(',')}&frame_index=${cvatFrameIndex}`;
+        const resp = await fetch(url);
+        const data = await resp.json();
+        if (!data.success) {
+            if (stEl) stEl.innerText = `❌ Erro ao buscar frame CVAT: ${data.error || 'falha desconhecida'}`;
+            return false;
+        }
+        setSampleImage(
+            data.image_base64,
+            data.width,
+            data.height,
+            `cvat:task_${data.task_id}:frame_${data.actual_frame}`,
+            `Fonte ativa: Tarefa CVAT #${data.task_id} (${data.task_name}) • Frame ${data.actual_frame} (${data.width}×${data.height}px)`
+        );
+        if (document.getElementById('treatment-result-box')?.style.display !== 'none') {
+            renderTreatmentResultImage(false);
+        }
+        return true;
+    }
+
+    function onRefCameraSelectChange() {
+        const sel = document.getElementById('ref-camera-select');
+        if (!sel || !sel.value) return;
+        const opt = sel.options[sel.selectedIndex];
+        // Se a câmera selecionada tiver um recorte salvo na Aquisição, oferece/aplica coordenadas como ponto de partida caso ainda não confirmado
+        if (opt && opt.getAttribute('data-crop-enabled') === 'true' && !cropPositionConfirmed) {
+            const cw = parseInt(opt.getAttribute('data-crop-w') || '', 10);
+            const ch = parseInt(opt.getAttribute('data-crop-h') || '', 10);
+            const cx = parseInt(opt.getAttribute('data-crop-x') || '0', 10) || 0;
+            const cy = parseInt(opt.getAttribute('data-crop-y') || '0', 10) || 0;
+            if (!isNaN(cw) && !isNaN(ch) && cw >= 16 && ch >= 16) {
+                document.getElementById('crop_width').value = cw;
+                document.getElementById('crop_height').value = ch;
+                document.getElementById('crop_x').value = cx;
+                document.getElementById('crop_y').value = cy;
+                cropPositionConfirmed = true;
+                updateCropStatusBadge();
+            }
+        }
+    }
+
+    async function loadCameraSampleFrame() {
+        const sel = document.getElementById('ref-camera-select');
+        const camUrl = (sel?.value || '').trim();
+        if (!camUrl) {
+            alert('Selecione uma câmera cadastrada do projeto antes de capturar.');
+            return false;
+        }
+        const opt = sel.options[sel.selectedIndex];
+        const camName = opt?.getAttribute('data-cam-name') || 'Câmera';
+        const btn = document.getElementById('btn-capture-project-cam');
+        const stEl = document.getElementById('ref-source-status');
+        if (btn) { btn.disabled = true; btn.innerText = '⏳...'; }
+        if (stEl) stEl.innerText = `⏳ Capturando snapshot ao vivo de ${camName}...`;
+
+        try {
+            const resp = await fetch('/training/camera-snapshot', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    direct_url: camUrl,
+                    camera_name: camName,
+                    use_rtsp: camUrl.toLowerCase().startsWith('rtsp://'),
+                }),
+            });
+            const data = await resp.json();
+            if (!data.success || !data.image_base64) {
+                if (stEl) stEl.innerText = `❌ Falha ao capturar câmera ${camName}: ${data.error || 'sem resposta'}`;
+                return false;
+            }
+            const imgTmp = new Image();
+            await new Promise((resolve) => {
+                imgTmp.onload = resolve;
+                imgTmp.src = data.image_base64;
+            });
+            setSampleImage(
+                data.image_base64,
+                imgTmp.naturalWidth || 1920,
+                imgTmp.naturalHeight || 1080,
+                `camera:${camName}`,
+                `Fonte ativa: Câmera do Projeto '${camName}' (${imgTmp.naturalWidth}×${imgTmp.naturalHeight}px)`
+            );
+            if (document.getElementById('treatment-result-box')?.style.display !== 'none') {
+                renderTreatmentResultImage(false);
+            }
+            return true;
+        } finally {
+            if (btn) { btn.disabled = false; btn.innerText = '📷 Capturar'; }
+        }
+    }
+
+    function loadUploadedSampleFrame(input) {
+        const file = input?.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            const imgTmp = new Image();
+            imgTmp.onload = () => {
+                setSampleImage(
+                    reader.result,
+                    imgTmp.naturalWidth,
+                    imgTmp.naturalHeight,
+                    `upload:${file.name}`,
+                    `Fonte ativa: Imagem local '${file.name}' (${imgTmp.naturalWidth}×${imgTmp.naturalHeight}px)`
+                );
+                if (document.getElementById('treatment-result-box')?.style.display !== 'none') {
+                    renderTreatmentResultImage(false);
+                }
+            };
+            imgTmp.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+    }
+
+    function syncModalImage() {
+        const modalImg = document.getElementById('crop-modal-img');
+        if (!modalImg || !lastSampleDataUrl) return;
+        modalImg.onload = () => {
+            if (modalImg.naturalWidth > 0) lastSampleWidth = modalImg.naturalWidth;
+            if (modalImg.naturalHeight > 0) lastSampleHeight = modalImg.naturalHeight;
+            if (!cropPositionConfirmed) {
+                const dims = getModalCropDimensions();
+                modalCropX = Math.max(0, Math.floor((lastSampleWidth - dims.w) / 2));
+                modalCropY = Math.max(0, Math.floor((lastSampleHeight - dims.h) / 2));
+            }
+            renderCropModalOverlay();
+        };
+        modalImg.src = lastSampleDataUrl;
+    }
+
+    async function openCropModal() {
+        const btn = document.getElementById('btn-open-crop-modal');
+        if (!lastSampleDataUrl) {
+            if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Carregando frame de exemplo...'; }
+            try {
+                const ok = await loadCvatSampleFrame(false);
+                if (!ok) return;
+            } finally {
+                if (btn) { btn.disabled = false; updateCropStatusBadge(); }
+            }
+        }
+
+        const { w, h } = getCropDimensions();
+        const mwEl = document.getElementById('modal_crop_width');
+        const mhEl = document.getElementById('modal_crop_height');
+        if (mwEl) mwEl.value = w;
+        if (mhEl) mhEl.value = h;
+        syncModalPresetButtons(w, h);
+
+        modalCropX = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+        modalCropY = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+
+        syncModalImage();
+
+        const modalEl = document.getElementById('cropPositionModal');
+        if (modalEl && window.bootstrap) {
+            const modalInstance = bootstrap.Modal.getOrCreateInstance(modalEl);
+            modalInstance.show();
+        }
+    }
+
+    function applyModalCropPreset(w, h) {
+        const wEl = document.getElementById('modal_crop_width');
+        const hEl = document.getElementById('modal_crop_height');
+        if (wEl) wEl.value = w;
+        if (hEl) hEl.value = h;
+        syncModalPresetButtons(w, h);
+        renderCropModalOverlay();
+    }
+
+    function onModalDimensionInput() {
+        const rawW = parseInt(document.getElementById('modal_crop_width')?.value || '', 10);
+        const rawH = parseInt(document.getElementById('modal_crop_height')?.value || '', 10);
+        if (!isNaN(rawW) && !isNaN(rawH)) syncModalPresetButtons(rawW, rawH);
+        renderCropModalOverlay();
+    }
+
+    function clampModalCoords(x, y) {
+        const { w, h } = getModalCropDimensions();
+        const imgW = lastSampleWidth || document.getElementById('crop-modal-img')?.naturalWidth || 1920;
+        const imgH = lastSampleHeight || document.getElementById('crop-modal-img')?.naturalHeight || 1080;
+        const cropW = Math.min(w, imgW);
+        const cropH = Math.min(h, imgH);
+        const maxX = Math.max(0, imgW - cropW);
+        const maxY = Math.max(0, imgH - cropH);
+        return {
+            x: Math.max(0, Math.min(Math.round(x), maxX)),
+            y: Math.max(0, Math.min(Math.round(y), maxY)),
+            imgW, imgH, cropW, cropH, reqW: w, reqH: h,
+        };
+    }
+
+    function renderCropModalOverlay() {
+        const modalImg = document.getElementById('crop-modal-img');
+        const box = document.getElementById('crop-box-overlay');
+        const label = document.getElementById('crop-box-label');
+        const metaEl = document.getElementById('crop-modal-meta');
+        const warnEl = document.getElementById('crop-modal-size-warning');
+        const inputX = document.getElementById('modal_crop_x');
+        const inputY = document.getElementById('modal_crop_y');
+        if (!modalImg || !box) return;
+
+        const rect = modalImg.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const c = clampModalCoords(modalCropX, modalCropY);
+        modalCropX = c.x;
+        modalCropY = c.y;
+
+        const scaleX = rect.width / c.imgW;
+        const scaleY = rect.height / c.imgH;
+
+        box.style.left = `${c.x * scaleX}px`;
+        box.style.top = `${c.y * scaleY}px`;
+        box.style.width = `${c.cropW * scaleX}px`;
+        box.style.height = `${c.cropH * scaleY}px`;
+
+        if (label) label.innerText = `${c.cropW}×${c.cropH} (${c.x}, ${c.y})`;
+        if (metaEl) metaEl.innerText = `Imagem original: ${c.imgW}×${c.imgH}px • Recorte: ${c.cropW}×${c.cropH}px`;
+        if (warnEl) {
+            if (c.reqW > c.imgW || c.reqH > c.imgH) {
+                warnEl.style.display = 'block';
+                warnEl.innerText = `⚠️ A dimensão solicitada (${c.reqW}×${c.reqH}) ultrapassa a imagem (${c.imgW}×${c.imgH}) e será limitada a ${c.cropW}×${c.cropH}px.`;
+            } else {
+                warnEl.style.display = 'none';
+            }
+        }
+        if (inputX) { inputX.max = Math.max(0, c.imgW - c.cropW); inputX.value = c.x; }
+        if (inputY) { inputY.max = Math.max(0, c.imgH - c.cropH); inputY.value = c.y; }
+
+        const canvas = document.getElementById('crop-modal-preview-canvas');
+        if (canvas && modalImg.complete && modalImg.naturalWidth > 0) {
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+                const maxSide = 220;
+                const ratio = Math.min(maxSide / c.cropW, maxSide / c.cropH);
+                canvas.width = Math.max(1, Math.round(c.cropW * ratio));
+                canvas.height = Math.max(1, Math.round(c.cropH * ratio));
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(modalImg, c.x, c.y, c.cropW, c.cropH, 0, 0, canvas.width, canvas.height);
+            }
+        }
+    }
+
+    function onModalCoordInput() {
+        modalCropX = parseInt(document.getElementById('modal_crop_x')?.value || '0', 10) || 0;
+        modalCropY = parseInt(document.getElementById('modal_crop_y')?.value || '0', 10) || 0;
+        renderCropModalOverlay();
+    }
+
+    function centerCropBox() {
+        const { w, h } = getModalCropDimensions();
+        const imgW = lastSampleWidth || document.getElementById('crop-modal-img')?.naturalWidth || 1920;
+        const imgH = lastSampleHeight || document.getElementById('crop-modal-img')?.naturalHeight || 1080;
+        modalCropX = Math.max(0, Math.floor((imgW - Math.min(w, imgW)) / 2));
+        modalCropY = Math.max(0, Math.floor((imgH - Math.min(h, imgH)) / 2));
+        renderCropModalOverlay();
+    }
+
+    function confirmCropPosition() {
+        const rawW = parseInt(document.getElementById('modal_crop_width')?.value || '', 10);
+        const rawH = parseInt(document.getElementById('modal_crop_height')?.value || '', 10);
+        if (isNaN(rawW) || rawW < 16 || isNaN(rawH) || rawH < 16) {
+            alert('Informe largura e altura mínimas de 16px para o recorte.');
+            return;
+        }
+        const c = clampModalCoords(modalCropX, modalCropY);
+        document.getElementById('crop_width').value = c.cropW;
+        document.getElementById('crop_height').value = c.cropH;
+        document.getElementById('crop_x').value = c.x;
+        document.getElementById('crop_y').value = c.y;
+        cropPositionConfirmed = true;
+        updateCropStatusBadge();
+        if (typeof saveCurrentConfigToMemory === 'function') saveCurrentConfigToMemory();
+        if (document.getElementById('treatment-result-box')?.style.display !== 'none') {
+            renderTreatmentResultImage(false);
+        }
+        const modalEl = document.getElementById('cropPositionModal');
+        if (modalEl && window.bootstrap) {
+            const modalInstance = bootstrap.Modal.getInstance(modalEl);
+            if (modalInstance) modalInstance.hide();
+        }
+    }
+
+    function initCropModalInteractions() {
+        const stage = document.getElementById('crop-stage');
+        const box = document.getElementById('crop-box-overlay');
+        const modalImg = document.getElementById('crop-modal-img');
+        const modalEl = document.getElementById('cropPositionModal');
+        if (!stage || !box || !modalImg || !modalEl) return;
+
+        let dragging = false;
+        let startClientX = 0, startClientY = 0, startCropX = 0, startCropY = 0;
+
+        box.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragging = true;
+            startClientX = e.clientX;
+            startClientY = e.clientY;
+            startCropX = modalCropX;
+            startCropY = modalCropY;
+            if (box.setPointerCapture) box.setPointerCapture(e.pointerId);
+        });
+
+        box.addEventListener('pointermove', (e) => {
+            if (!dragging) return;
+            const rect = modalImg.getBoundingClientRect();
+            const imgW = lastSampleWidth || modalImg.naturalWidth || 1920;
+            const imgH = lastSampleHeight || modalImg.naturalHeight || 1080;
+            if (rect.width <= 0 || rect.height <= 0) return;
+            modalCropX = startCropX + (e.clientX - startClientX) * (imgW / rect.width);
+            modalCropY = startCropY + (e.clientY - startClientY) * (imgH / rect.height);
+            renderCropModalOverlay();
+        });
+
+        const stopDrag = (e) => {
+            if (!dragging) return;
+            dragging = false;
+            if (box.releasePointerCapture) {
+                try { box.releasePointerCapture(e.pointerId); } catch (_) {}
+            }
+        };
+        box.addEventListener('pointerup', stopDrag);
+        box.addEventListener('pointercancel', stopDrag);
+
+        stage.addEventListener('pointerdown', (e) => {
+            if (e.target === box) return;
+            const rect = modalImg.getBoundingClientRect();
+            const imgW = lastSampleWidth || modalImg.naturalWidth || 1920;
+            const imgH = lastSampleHeight || modalImg.naturalHeight || 1080;
+            if (rect.width <= 0 || rect.height <= 0) return;
+            const { w, h } = getModalCropDimensions();
+            modalCropX = (e.clientX - rect.left) * (imgW / rect.width) - (w / 2);
+            modalCropY = (e.clientY - rect.top) * (imgH / rect.height) - (h / 2);
+            renderCropModalOverlay();
+        });
+
+        modalEl.addEventListener('shown.bs.modal', () => renderCropModalOverlay());
+        modalEl.addEventListener('keydown', (e) => {
+            if (e.target && e.target.tagName === 'INPUT') return;
+            const step = e.shiftKey ? 10 : 1;
+            if (e.key === 'ArrowLeft') modalCropX -= step;
+            else if (e.key === 'ArrowRight') modalCropX += step;
+            else if (e.key === 'ArrowUp') modalCropY -= step;
+            else if (e.key === 'ArrowDown') modalCropY += step;
+            else return;
+            e.preventDefault();
+            renderCropModalOverlay();
+        });
+
+        window.addEventListener('resize', () => {
+            if (modalEl.classList.contains('show')) renderCropModalOverlay();
+        });
+    }
+
+    function renderTreatmentResultImage(scrollIntoView = true) {
+        const resultBox = document.getElementById('treatment-result-box');
+        const canvas = document.getElementById('treatment-result-canvas');
+        const badgesEl = document.getElementById('treatment-result-badges');
+        const metaEl = document.getElementById('treatment-result-meta');
+        if (!resultBox || !canvas || !lastSampleDataUrl) return;
+
+        const img = new Image();
+        img.onload = () => {
+            const imgW = img.naturalWidth || lastSampleWidth || 1920;
+            const imgH = img.naturalHeight || lastSampleHeight || 1080;
+            const cropEnabled = !!document.getElementById('crop_enabled')?.checked;
+            let sx = 0, sy = 0, sw = imgW, sh = imgH;
+            const badges = [`<span class="badge bg-secondary-subtle text-secondary border">Original: ${imgW}×${imgH}px</span>`];
+
+            if (cropEnabled && cropPositionConfirmed) {
+                const { w, h } = getCropDimensions();
+                const reqX = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+                const reqY = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+                sw = Math.min(w, imgW);
+                sh = Math.min(h, imgH);
+                sx = Math.max(0, Math.min(reqX, imgW - sw));
+                sy = Math.max(0, Math.min(reqY, imgH - sh));
+                badges.push(`<span class="badge bg-primary-subtle text-primary border border-primary-subtle">✂️ Recorte: ${sw}×${sh}px (X=${sx}, Y=${sy})</span>`);
+            } else if (cropEnabled && !cropPositionConfirmed) {
+                badges.push(`<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">⚠️ Recorte ativado (aguardando registro no modal)</span>`);
+            } else {
+                badges.push(`<span class="badge bg-light text-muted border">Sem alterações ativas (imagem original)</span>`);
+            }
+
+            canvas.width = sw;
+            canvas.height = sh;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+                ctx.clearRect(0, 0, sw, sh);
+                ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+            }
+
+            badges.push(`<span class="badge bg-success-subtle text-success border border-success-subtle">Saída Final no Treino: ${sw}×${sh}px</span>`);
+            if (badgesEl) badgesEl.innerHTML = badges.join('');
+            if (metaEl) {
+                metaEl.innerText = cropEnabled && cropPositionConfirmed
+                    ? `Pré-visualização exata da imagem que o YOLO receberá no treinamento (${sw}×${sh}px recortada em X=${sx}, Y=${sy}). Imagens originais no CVAT não serão modificadas.`
+                    : `Pré-visualização da imagem original (${sw}×${sh}px) sem modificações aplicadas.`;
+            }
+            resultBox.style.display = 'block';
+            if (scrollIntoView) resultBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        };
+        img.src = lastSampleDataUrl;
+    }
+
+    async function previewTreatmentResult() {
+        const btn = document.getElementById('btn-preview-treatment-result');
+        if (!lastSampleDataUrl) {
+            if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Carregando frame...'; }
+            try {
+                const ok = await loadCvatSampleFrame(false);
+                if (!ok) return;
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerHTML = '👁️ Visualizar Resultado'; }
+            }
+        }
+        renderTreatmentResultImage(true);
+    }
 
     function switchModelFamily(family) {
         currentModelFamily = family;
@@ -572,7 +1371,6 @@
             }
         });
 
-        // Se a opção selecionada atualmente for de outra família, auto-seleciona a primeira dessa família
         if (family === 'yolo26' && !selectedModelChoice.startsWith('yolo26')) {
             const radio = document.querySelector('input[name="model_name_choice"][value="yolo26n"]');
             if (radio) { radio.checked = true; selectModelChoice('yolo26n'); }
@@ -593,49 +1391,54 @@
 
     function selectModelChoice(val) {
         selectedModelChoice = val;
-        if (val.startsWith('yolo26')) {
-            currentModelFamily = 'yolo26';
-        } else if (val.startsWith('yolo11')) {
-            currentModelFamily = 'yolo11';
-        } else if (val === 'custom_local') {
-            currentModelFamily = 'custom_local';
-        }
+        if (val.startsWith('yolo26')) currentModelFamily = 'yolo26';
+        else if (val.startsWith('yolo11')) currentModelFamily = 'yolo11';
+        else if (val === 'custom_local') currentModelFamily = 'custom_local';
 
         const customSelector = document.getElementById('custom-model-selector');
-        if (customSelector) {
-            customSelector.style.display = (val === 'custom_local') ? 'block' : 'none';
-        }
+        if (customSelector) customSelector.style.display = (val === 'custom_local') ? 'block' : 'none';
         if (typeof saveCurrentConfigToMemory === 'function') saveCurrentConfigToMemory();
     }
 
     function handleModeChange(mode) {
         const modeEl = document.getElementById('train-mode');
-        if (modeEl && mode) {
-            modeEl.classList.remove('is-invalid');
-        }
+        if (modeEl && mode) modeEl.classList.remove('is-invalid');
         const deriveContainer = document.getElementById('derive-polygons-container');
-        if (deriveContainer) {
-            deriveContainer.style.display = (mode === 'detection') ? 'block' : 'none';
+        if (deriveContainer) deriveContainer.style.display = (mode === 'detection') ? 'block' : 'none';
+        if (typeof saveCurrentConfigToMemory === 'function') saveCurrentConfigToMemory();
+    }
+
+    function onResolutionModeChange() {
+        const sel = document.getElementById('resolution_mode');
+        const inp = document.getElementById('train-image-size');
+        const hint = document.getElementById('native-resolution-hint');
+        const isNative = sel && sel.value === 'native';
+        if (inp) {
+            inp.style.display = isNative ? 'none' : 'block';
+            inp.disabled = isNative;
+        }
+        if (hint) {
+            hint.style.display = isNative ? 'block' : 'none';
+            if (isNative) {
+                const cropOn = !!document.getElementById('crop_enabled')?.checked;
+                if (cropOn && cropPositionConfirmed) {
+                    const { w, h } = getCropDimensions();
+                    hint.innerHTML = `Tamanho normal do recorte: <strong>${w}×${h}px</strong> (<code>rect=True</code>).`;
+                } else if (lastSampleWidth > 0 && lastSampleHeight > 0) {
+                    hint.innerHTML = `Tamanho normal da imagem: <strong>${lastSampleWidth}×${lastSampleHeight}px</strong> (<code>rect=True</code>).`;
+                } else {
+                    hint.innerHTML = 'Usa o tamanho normal real da imagem/recorte (<code>rect=True</code>).';
+                }
+            }
         }
         if (typeof saveCurrentConfigToMemory === 'function') saveCurrentConfigToMemory();
     }
 
-    function advanceToStep4() {
-        if (typeof saveCurrentConfigToMemory === 'function') saveCurrentConfigToMemory();
-        const step4 = document.getElementById('step-4-card');
-        if (step4) {
-            step4.style.display = 'block';
-            scrollToStep('step-4-card');
-            setWizardStep(4);
-        }
-    }
-
-    function updateStep5Summary() {
+    function updateStep6Summary() {
         const form = document.getElementById('train-start-form');
         if (!form) return;
         const fd = new FormData(form);
 
-        // Modelo
         const modelChoice = fd.get('model_name_choice') || 'yolo26n';
         const modelNames = {
             'yolo26n': 'YOLO26 Nano (~2.6M params • End-to-End)',
@@ -653,37 +1456,31 @@
         const modelEl = document.getElementById('summary-model');
         if (modelEl) modelEl.innerText = modelNames[modelChoice] || modelChoice;
 
-        // Framework
         const fwEl = document.getElementById('summary-framework');
         if (fwEl) {
-            if (modelChoice.startsWith('yolo26')) {
-                fwEl.innerText = 'YOLO26 — Ultralytics (End-to-End NMS-Free)';
-            } else if (modelChoice.startsWith('yolo11')) {
-                fwEl.innerText = 'YOLO11 — Ultralytics';
-            } else {
-                fwEl.innerText = 'YOLO — Ultralytics';
-            }
+            if (modelChoice.startsWith('yolo26')) fwEl.innerText = 'YOLO26 — Ultralytics (End-to-End NMS-Free)';
+            else if (modelChoice.startsWith('yolo11')) fwEl.innerText = 'YOLO11 — Ultralytics';
+            else fwEl.innerText = 'YOLO — Ultralytics';
         }
 
-        // Imagens
         const allImgs = fd.get('train_all_images_choice') === 'true';
         const imgsEl = document.getElementById('summary-images');
         if (imgsEl) imgsEl.innerText = allImgs ? 'Todas as Imagens (c/ Fundo Negativo)' : 'Apenas Imagens Anotadas';
+        const dsImgsBadge = document.getElementById('summary-dataset-images-badge');
+        if (dsImgsBadge) {
+            dsImgsBadge.innerText = allImgs
+                ? '{{ stats.total_images }} imagem(ns) no treino ({{ stats.annotated_images }} anotadas + {{ stats.empty_images }} sem classe)'
+                : '{{ stats.annotated_images }} imagem(ns) anotada(s) no treino ({{ stats.empty_images }} sem classe ignoradas)';
+        }
 
-        // Modo
         const mode = fd.get('mode') || '';
         const modeEl = document.getElementById('summary-mode');
         if (modeEl) {
-            if (mode === 'segmentation') {
-                modeEl.innerText = 'Segmentation (Polígonos)';
-            } else if (mode === 'detection') {
-                modeEl.innerText = 'Detection (Bounding Boxes)';
-            } else {
-                modeEl.innerText = 'Não selecionado';
-            }
+            if (mode === 'segmentation') modeEl.innerText = 'Segmentation (Polígonos)';
+            else if (mode === 'detection') modeEl.innerText = 'Detection (Bounding Boxes)';
+            else modeEl.innerText = 'Não selecionado';
         }
 
-        // Épocas, Batch, Imgsz, Dispositivo
         const epochsEl = document.getElementById('summary-epochs');
         if (epochsEl) epochsEl.innerText = fd.get('epochs') || '1000';
 
@@ -691,25 +1488,44 @@
         if (batchEl) batchEl.innerText = fd.get('batch') || '16';
 
         const imgszEl = document.getElementById('summary-imgsz');
-        if (imgszEl) imgszEl.innerText = (fd.get('image_size') || '640') + ' px';
+        if (imgszEl) {
+            const isNative = document.getElementById('resolution_mode')?.value === 'native';
+            if (isNative) {
+                const cropOn = !!document.getElementById('crop_enabled')?.checked;
+                if (cropOn && cropPositionConfirmed) {
+                    const { w, h } = getCropDimensions();
+                    imgszEl.innerText = `📐 Tamanho Normal (${w}×${h} px • rect=True)`;
+                } else if (lastSampleWidth > 0 && lastSampleHeight > 0) {
+                    imgszEl.innerText = `📐 Tamanho Normal (${lastSampleWidth}×${lastSampleHeight} px • rect=True)`;
+                } else {
+                    imgszEl.innerText = '📐 Tamanho Normal da Imagem (rect=True)';
+                }
+            } else {
+                imgszEl.innerText = (fd.get('image_size') || '640') + ' px';
+            }
+        }
 
         const devEl = document.getElementById('summary-device');
         const devVal = fd.get('device') || 'auto';
         if (devEl) devEl.innerText = devVal === 'cuda:0' ? 'CUDA GPU 0' : (devVal === 'cpu' ? 'CPU' : 'Auto (GPU/CPU)');
-    }
 
-    function advanceToStep5() {
-        if (typeof saveCurrentConfigToMemory === 'function') saveCurrentConfigToMemory();
-        updateStep5Summary();
-        const step5 = document.getElementById('step-5-card');
-        if (step5) {
-            step5.style.display = 'block';
-            scrollToStep('step-5-card');
-            setWizardStep(5);
+        const treatEl = document.getElementById('summary-treatment');
+        if (treatEl) {
+            const cropOn = !!document.getElementById('crop_enabled')?.checked;
+            if (cropOn) {
+                const { w, h } = getCropDimensions();
+                const x = Math.max(0, parseInt(document.getElementById('crop_x')?.value || '0', 10) || 0);
+                const y = Math.max(0, parseInt(document.getElementById('crop_y')?.value || '0', 10) || 0);
+                treatEl.innerText = `✂️ Recorte ${w}×${h} px em (X=${x}, Y=${y}) — posicionamento será salvo com o modelo`;
+            } else {
+                treatEl.innerText = 'Original (Sem Recorte)';
+            }
         }
     }
 
-    // Ao carregar a análise, ativa a Etapa 3 (Framework) no stepper
+    initCropModalInteractions();
+
+    // Ao carregar a análise, ativa a Etapa 3 (Tratamento) no stepper
     if (typeof setWizardStep === 'function') {
         setWizardStep(3);
     }

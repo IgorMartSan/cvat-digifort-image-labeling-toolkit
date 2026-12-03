@@ -72,6 +72,19 @@
                     <a href="/prediction" class="nav-tab-link {% if active_tab == 'prediction' %}active{% endif %}">
                         🎯 Auto-Anotação
                     </a>
+                    <!-- Dropdown Ferramentas de Dataset -->
+                    <div class="dropdown">
+                        <a href="/dataset-tools/clone" class="nav-tab-link dropdown-toggle {% if active_tab == 'dataset_tools' %}active{% endif %}" id="dropdownDatasetTools" data-bs-toggle="dropdown" aria-expanded="false">
+                            🧰 Ferramentas de Dataset
+                        </a>
+                        <ul class="dropdown-menu shadow-sm border mt-1" aria-labelledby="dropdownDatasetTools" style="font-size: 0.9rem;">
+                            <li>
+                                <a class="dropdown-item py-2 d-flex align-items-center gap-2 {% if active_tab == 'dataset_tools' and active_subtab == 'clone' %}fw-bold text-primary{% endif %}" href="/dataset-tools/clone">
+                                    <span>✂️</span> Clonar Dataset com Tratamento
+                                </a>
+                            </li>
+                        </ul>
+                    </div>
                     <a href="/jobs" class="nav-tab-link {% if active_tab == 'jobs' %}active{% endif %}">
                         📋 Fila de Tarefas
                     </a>
@@ -140,6 +153,54 @@
         };
         window.alert = function(message) {
             window.showSystemAlert(message);
+        };
+
+        window.renderSelectedTaskClassSummary = function(checkboxSelector, containerId) {
+            const container = document.getElementById(containerId);
+            if (!container) return;
+            const checked = document.querySelectorAll(checkboxSelector + ':checked');
+            if (checked.length === 0) {
+                container.innerHTML = '<span class="text-muted small">Marque tarefas para ver a soma de labels por classe e imagens sem classe.</span>';
+                return;
+            }
+            const classTotals = {};
+            let totalEmpty = 0;
+            let totalImages = 0;
+            let totalLabels = 0;
+
+            checked.forEach(cb => {
+                totalImages += parseInt(cb.getAttribute('data-images') || '0', 10) || 0;
+                totalEmpty += parseInt(cb.getAttribute('data-empty-images') || '0', 10) || 0;
+                const rawJson = cb.getAttribute('data-class-counts') || '{}';
+                try {
+                    const obj = JSON.parse(rawJson);
+                    Object.keys(obj).forEach(cls => {
+                        const val = parseInt(obj[cls] || 0, 10) || 0;
+                        classTotals[cls] = (classTotals[cls] || 0) + val;
+                        totalLabels += val;
+                    });
+                } catch (e) {}
+            });
+
+            container.innerHTML = '';
+            const prefix = document.createElement('span');
+            prefix.className = 'text-muted small me-2';
+            prefix.innerHTML = 'Selecionado: <strong class="text-dark">' + totalImages + '</strong> fotos · <strong class="text-dark">' + totalLabels + '</strong> labels';
+            container.appendChild(prefix);
+
+            Object.keys(classTotals).sort((a, b) => classTotals[b] - classTotals[a]).forEach(cls => {
+                const badge = document.createElement('span');
+                badge.className = 'badge bg-secondary-subtle text-dark border me-1';
+                badge.style.fontSize = '0.75rem';
+                badge.textContent = cls + ': ' + classTotals[cls];
+                container.appendChild(badge);
+            });
+
+            const emptyBadge = document.createElement('span');
+            emptyBadge.className = 'badge border ' + (totalEmpty > 0 ? 'bg-warning-subtle text-warning-emphasis border-warning-subtle' : 'bg-success-subtle text-success border-success-subtle');
+            emptyBadge.style.fontSize = '0.75rem';
+            emptyBadge.textContent = 'Sem classe: ' + totalEmpty + ' foto(s)';
+            container.appendChild(emptyBadge);
         };
     </script>
     {% block scripts %}{% endblock %}
