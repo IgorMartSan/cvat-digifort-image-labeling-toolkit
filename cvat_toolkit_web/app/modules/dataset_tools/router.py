@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import List
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.core.cvat import (
     get_project_tasks_summary,
@@ -12,11 +12,12 @@ from app.core.cvat import (
 )
 from app.core.templates import templates
 from app.modules.dataset_tools.schemas import StartCloneProjectRequest
-from app.modules.dataset_tools.service import start_clone_project_job
-from app.modules.training.service import (
-    analyze_dataset_service,
-    list_project_camera_sources_service,
+from app.modules.dataset_tools.service import (
+    list_clone_task_frames,
+    preview_clone_task_frame,
+    start_clone_project_job,
 )
+from app.modules.training.service import analyze_dataset_service
 
 router = APIRouter(prefix="/dataset-tools", tags=["dataset_tools"])
 
@@ -24,6 +25,13 @@ router = APIRouter(prefix="/dataset-tools", tags=["dataset_tools"])
 class AnalyzeCloneRequest(BaseModel):
     project_id: int
     task_ids: List[int]
+
+
+class ClonePreviewRequest(BaseModel):
+    project_id: int
+    task_id: int
+    frame_index: int
+    treatment: dict = Field(default_factory=dict)
 
 
 @router.get("/clone", response_class=HTMLResponse)
@@ -110,7 +118,6 @@ def analyze_for_clone(request: Request, req: AnalyzeCloneRequest):
     try:
         raw_analysis = analyze_dataset_service(req.project_id, req.task_ids)
         analysis = _normalize_clone_analysis(raw_analysis, req.task_ids)
-        camera_sources = list_project_camera_sources_service(req.project_id)
         projects = list_projects()
         organizations = list_organizations()
     except Exception as exc:
@@ -130,11 +137,26 @@ def analyze_for_clone(request: Request, req: AnalyzeCloneRequest):
             "source_project_name": source_project_name,
             "task_ids": req.task_ids,
             "analysis": analysis,
-            "camera_sources": camera_sources,
             "projects": projects,
             "organizations": organizations,
         },
     )
+
+
+@router.get("/task-frames")
+def list_clone_task_frames_endpoint(project_id: int = Query(...), task_id: int = Query(...)):
+    try:
+        return {"success": True, "frames": list_clone_task_frames(project_id, task_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/preview")
+def preview_clone_task_frame_endpoint(req: ClonePreviewRequest):
+    try:
+        return preview_clone_task_frame(req.project_id, req.task_id, req.frame_index, req.treatment)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/start", response_class=JSONResponse)

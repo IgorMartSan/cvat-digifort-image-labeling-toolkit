@@ -237,6 +237,9 @@ def _crop_frame_to_jpeg(
     raw_bytes: bytes,
     treatment: Optional[Dict[str, Any]],
 ) -> Tuple[bytes, Tuple[int, int, int, int], Tuple[int, int]]:
+    import cv2
+    import numpy as np
+
     with Image.open(io.BytesIO(raw_bytes)) as img_raw:
         img = ImageOps.exif_transpose(img_raw)
         if img.mode != "RGB":
@@ -249,9 +252,155 @@ def _crop_frame_to_jpeg(
 
         rx1, ry1, rx2, ry2 = crop_box
         cropped = img if crop_box == (0, 0, img_w, img_h) else img.crop(crop_box)
+        rgb = np.asarray(cropped, dtype=np.uint8)
+        cfg = treatment or {}
+
+        if cfg.get("tone_mapping"):
+            mapper = cv2.createTonemapReinhard(gamma=1.0, intensity=0.0, light_adapt=0.8, color_adapt=0.0)
+            rgb = np.clip(mapper.process(rgb.astype(np.float32) / 255.0) * 255.0, 0, 255).astype(np.uint8)
+        exposure_ev = max(-3.0, min(3.0, float(cfg.get("exposure_ev", 0) or 0))) if cfg.get("exposure") else 0.0
+        brightness = max(0.3, min(2.0, float(cfg.get("brightness", 1) or 1)))
+        contrast = max(0.3, min(2.0, float(cfg.get("contrast", 1) or 1)))
+        rgb = np.clip(((rgb.astype(np.float32) - 127.5) * contrast + 127.5) * brightness * (2.0 ** exposure_ev), 0, 255).astype(np.uint8)
+
+        gamma = max(0.3, min(2.5, float(cfg.get("gamma", 1) or 1)))
+        if abs(gamma - 1.0) > 0.001:
+            lut = np.clip(((np.arange(256, dtype=np.float32) / 255.0) ** (1.0 / gamma)) * 255.0, 0, 255).astype(np.uint8)
+            rgb = cv2.LUT(rgb, lut)
+
+        if cfg.get("grayscale"):
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        if cfg.get("white_balance"):
+            means = rgb.astype(np.float32).mean(axis=(0, 1))
+            gray_mean = float(means.mean())
+            gains = gray_mean / np.maximum(means, 1.0)
+            rgb = np.clip(rgb.astype(np.float32) * gains.reshape(1, 1, 3), 0, 255).astype(np.uint8)
+        if cfg.get("color_normalize"):
+            normalized = []
+            for channel in cv2.split(rgb):
+                low, high = np.percentile(channel, (1, 99))
+                if high <= low:
+                    normalized.append(channel)
+                else:
+                    normalized.append(np.clip((channel.astype(np.float32) - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8))
+            rgb = cv2.merge(normalized)
+
+        if cfg.get("clahe") or cfg.get("shadows_highlights"):
+            lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+            clip_limit = 2.0 if cfg.get("clahe") else 1.4
+            lab[:, :, 0] = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8)).apply(lab[:, :, 0])
+            rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+        if cfg.get("histogram_equalization"):
+            lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+            lab[:, :, 0] = cv2.equalizeHist(lab[:, :, 0])
+            rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+        if cfg.get("retinex"):
+            float_rgb = rgb.astype(np.float32) + 1.0
+            illumination = cv2.GaussianBlur(float_rgb, (0, 0), sigmaX=30)
+            retinex = np.log(float_rgb) - np.log(illumination + 1.0)
+            low, high = np.percentile(retinex, (1, 99))
+            rgb = np.clip((retinex - low) * (255.0 / max(high - low, 1e-3)), 0, 255).astype(np.uint8)
+
+        saturation = max(0.0, min(2.0, float(cfg.get("saturation", 1) or 0)))
+        if abs(saturation - 1.0) > 0.001 and not cfg.get("grayscale"):
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * saturation, 0, 255)
+            rgb = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
+        if cfg.get("invert"):
+            rgb = 255 - rgb
+
+        denoise = cfg.get("denoise", "none")
+        if denoise == "gaussian":
+            rgb = cv2.GaussianBlur(rgb, (5, 5), 0)
+        elif denoise == "median":
+            rgb = cv2.medianBlur(rgb, 5)
+        elif denoise == "bilateral":
+            rgb = cv2.bilateralFilter(rgb, 9, 75, 75)
+
+        if cfg.get("dehaze"):
+            normalized = rgb.astype(np.float32) / 255.0
+            dark = cv2.erode(np.min(normalized, axis=2), np.ones((15, 15), np.uint8))
+            atmosphere = np.percentile(normalized.reshape(-1, 3), 99, axis=0)
+            transmission = np.clip(1.0 - 0.75 * dark[:, :, None], 0.15, 1.0)
+            rgb = np.clip((normalized - atmosphere.reshape(1, 1, 3)) / transmission + atmosphere.reshape(1, 1, 3), 0, 1)
+            rgb = (rgb * 255.0).astype(np.uint8)
+
+        sharpen = max(0.0, min(2.0, float(cfg.get("sharpen", 0) or 0)))
+        if sharpen > 0:
+            if cfg.get("sharpen_method") == "laplacian":
+                edges = cv2.Laplacian(rgb, cv2.CV_32F, ksize=3)
+                rgb = np.clip(rgb.astype(np.float32) - sharpen * edges, 0, 255).astype(np.uint8)
+            else:
+                blurred = cv2.GaussianBlur(rgb, (0, 0), 1.2)
+                rgb = np.clip(rgb.astype(np.float32) + sharpen * (rgb.astype(np.float32) - blurred.astype(np.float32)), 0, 255).astype(np.uint8)
+
+        output_size = (rx2 - rx1, ry2 - ry1)
+        if cfg.get("resize_enabled"):
+            out_w = max(32, min(10000, int(cfg.get("resize_width", output_size[0]) or output_size[0])))
+            out_h = max(32, min(10000, int(cfg.get("resize_height", output_size[1]) or output_size[1])))
+            rgb = cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_AREA if out_w < output_size[0] else cv2.INTER_CUBIC)
+            output_size = (out_w, out_h)
+
         buf = io.BytesIO()
-        cropped.save(buf, format="JPEG", quality=95, subsampling=0)
-        return buf.getvalue(), crop_box, (rx2 - rx1, ry2 - ry1)
+        Image.fromarray(rgb, mode="RGB").save(buf, format="JPEG", quality=95, subsampling=0)
+        return buf.getvalue(), crop_box, output_size
+
+
+def list_clone_task_frames(project_id: int, task_id: int) -> List[Dict[str, Any]]:
+    """Lista os frames ativos da task para os seletores de imagem da prévia."""
+    with get_cvat_client() as client:
+        project = client.projects.retrieve(int(project_id))
+        task = next((t for t in project.get_tasks() if int(t.id) == int(task_id)), None)
+        if task is None:
+            raise ValueError(f"Task #{task_id} não pertence ao projeto #{project_id}.")
+        meta = task.get_meta()
+        size = int(_value(meta, "size", 0) or 0)
+        deleted = set(_value(meta, "deleted_frames", []) or [])
+        return [
+            {"position": position, "frame_index": frame, "label": f"Imagem {position + 1} · Frame CVAT {frame}"}
+            for position, frame in enumerate(frame for frame in range(size) if frame not in deleted)
+        ]
+
+
+def preview_clone_task_frame(project_id: int, task_id: int, frame_index: int, treatment: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Retorna o frame CVAT original e sua cópia processada para a prévia ao vivo."""
+    with get_cvat_client() as client:
+        project = client.projects.retrieve(int(project_id))
+        task = next((t for t in project.get_tasks() if int(t.id) == int(task_id)), None)
+        if task is None:
+            raise ValueError(f"Task #{task_id} não pertence ao projeto #{project_id}.")
+        meta = task.get_meta()
+        size = int(_value(meta, "size", 0) or 0)
+        deleted = set(_value(meta, "deleted_frames", []) or [])
+        if frame_index < 0 or frame_index >= size or frame_index in deleted:
+            raise ValueError(f"Frame CVAT #{frame_index} não está disponível nesta task.")
+        raw = get_cached_frame_bytes(task, frame_index)
+    result = preview_clone_image_bytes(raw, treatment)
+    result.update({"task_id": int(task_id), "frame_index": int(frame_index)})
+    return result
+
+
+def preview_clone_image_bytes(raw: bytes, treatment: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Retorna uma imagem enviada pelo navegador e seu resultado tratado."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    jpeg_bytes, _, output_size = _crop_frame_to_jpeg(raw, treatment)
+    with Image.open(io.BytesIO(raw)) as src:
+        src_buf = io.BytesIO()
+        src.convert("RGB").save(src_buf, format="JPEG", quality=90)
+        original_b64 = base64.b64encode(src_buf.getvalue()).decode("ascii")
+    processed_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    return {
+        "success": True,
+        "original_image_base64": f"data:image/jpeg;base64,{original_b64}",
+        "image_base64": f"data:image/jpeg;base64,{processed_b64}",
+        "width": output_size[0],
+        "height": output_size[1],
+    }
 
 
 def _group_shapes_by_frame(annotations: Any) -> Dict[int, List[Any]]:
@@ -294,7 +443,7 @@ def _prepare_cloned_task_dir(
             raise CloneCancelledError("Cancelado pelo usuário.")
 
         raw_bytes = get_cached_frame_bytes(source_task, src_frame_idx)
-        jpeg_bytes, crop_box, _ = _crop_frame_to_jpeg(raw_bytes, req.treatment)
+        jpeg_bytes, crop_box, output_size = _crop_frame_to_jpeg(raw_bytes, req.treatment)
 
         frame_shapes_reqs: List[models.LabeledShapeRequest] = []
         for shape in shapes_by_frame.get(src_frame_idx, []):
@@ -320,6 +469,11 @@ def _prepare_cloned_task_dir(
                 continue
 
             clipped_type, clipped_points = clipped
+            source_w = max(1, crop_box[2] - crop_box[0])
+            source_h = max(1, crop_box[3] - crop_box[1])
+            scale_x = output_size[0] / source_w
+            scale_y = output_size[1] / source_h
+            clipped_points = [round(float(value) * (scale_x if idx % 2 == 0 else scale_y), 2) for idx, value in enumerate(clipped_points)]
             frame_shapes_reqs.append(
                 models.LabeledShapeRequest(
                     type=clipped_type,

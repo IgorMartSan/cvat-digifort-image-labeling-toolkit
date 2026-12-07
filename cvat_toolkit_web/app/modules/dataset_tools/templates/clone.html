@@ -9,7 +9,7 @@
         <div class="mb-3">
             <h4 class="fw-bold mb-1">Clonar Dataset com Tratamento</h4>
             <p class="text-muted small mb-0">
-                Copie imagens e anotações (bounding boxes e polígonos de segmentação) para outro projeto aplicando recorte sem perder ou desalinhar as labels.
+                Copie imagens e anotações para outro projeto aplicando recorte, ajustes de imagem e filtros visuais com as labels alinhadas ao resultado.
             </p>
         </div>
 
@@ -78,7 +78,7 @@
     let cloneSourceProjectId = '';
 
     let savedCloneConfig = {
-        crop_enabled: true,
+        crop_enabled: false,
         crop_width: '640',
         crop_height: '640',
         crop_x: '0',
@@ -206,6 +206,9 @@
                 restoreCloneConfigState();
             }
             showCloneStep(3);
+            if (typeof window.initializeCloneImagePreview === 'function') {
+                window.initializeCloneImagePreview();
+            }
         } catch (err) {
             alert('Falha de comunicação ao analisar dataset: ' + err);
         } finally {
