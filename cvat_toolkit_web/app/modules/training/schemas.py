@@ -12,7 +12,7 @@ class AnalyzeRequest(BaseModel):
 class StartTrainRequest(BaseModel):
     project_id: int
     task_ids: List[int]
-    mode: str = Field(pattern="^(detection|segmentation)$")
+    mode: str = Field(pattern="^(detection|segmentation|pose)$")
     derive_polygons: bool = True
     train_all_images: bool = False
     model_name: str = "yolo11n"

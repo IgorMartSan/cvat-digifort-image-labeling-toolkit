@@ -14,7 +14,12 @@ from app.core.acquisition_manager import (
     get_saved_camera_urls,
 )
 from app.core.config import APP_ROOT, DATA_DIR, MODELS_DIR
-from app.core.cvat import get_cvat_client, get_project_labels, list_projects
+from app.core.cvat import (
+    get_cvat_client,
+    get_project_labels,
+    get_project_skeleton_schemas,
+    list_projects,
+)
 from app.core.events import sse_manager
 from app.frameworks import TRAINERS
 from app.frameworks.yolo.annotations import analyze_annotations, shapes_from
@@ -44,12 +49,14 @@ def analyze_dataset_service(project_id: int, task_ids: List[int]) -> Dict[str, A
     with get_cvat_client() as client:
         project = client.projects.retrieve(project_id)
         project_labels = get_project_labels(project_id)
+        skeleton_schemas = get_project_skeleton_schemas(project_id)
         valid_tasks = [t for t in project.get_tasks() if int(t.id) in task_ids]
 
         all_shapes = []
         total_images = 0
         annotated_frames_detection = 0
         annotated_frames_segmentation = 0
+        annotated_frames_pose = 0
 
         for task in valid_tasks:
             meta = task.get_meta()
@@ -79,6 +86,7 @@ def analyze_dataset_service(project_id: int, task_ids: List[int]) -> Dict[str, A
 
             annotated_frames_detection += sum(bool(kinds & {"rectangle", "polygon"}) for kinds in frame_types.values())
             annotated_frames_segmentation += sum("polygon" in kinds for kinds in frame_types.values())
+            annotated_frames_pose += sum(bool(kinds & {"skeleton", "points"}) for kinds in frame_types.values())
 
         stats = analyze_annotations({"shapes": all_shapes}, total_images, project_labels)
 
@@ -88,10 +96,14 @@ def analyze_dataset_service(project_id: int, task_ids: List[int]) -> Dict[str, A
             "empty_images": stats.empty_images,
             "rectangles": stats.rectangles,
             "polygons": stats.polygons,
+            "skeletons": stats.skeletons,
+            "points": stats.points,
             "labels": stats.labels,
             "incompatible": stats.incompatible,
             "detection_compatible_frames": annotated_frames_detection,
             "segmentation_compatible_frames": annotated_frames_segmentation,
+            "pose_compatible_frames": annotated_frames_pose,
+            "skeleton_schemas": list(skeleton_schemas.values()),
         }
 
 
@@ -129,6 +141,7 @@ def execute_training_job_sync(job: Any, queue_mgr: Any) -> None:
         with get_cvat_client() as client:
             project = client.projects.retrieve(req.project_id)
             project_labels = get_project_labels(req.project_id)
+            skeleton_schemas = get_project_skeleton_schemas(req.project_id) if req.mode == "pose" else None
             tasks = [t for t in project.get_tasks() if int(t.id) in req.task_ids]
 
             queue_mgr.append_log(
@@ -152,6 +165,7 @@ def execute_training_job_sync(job: Any, queue_mgr: Any) -> None:
                     derive_polygons=req.derive_polygons,
                     include_empty=req.train_all_images,
                     on_progress=on_download_progress,
+                    skeleton_schemas=skeleton_schemas,
                 )
                 items.extend(task_items)
                 queue_mgr.append_log(
@@ -265,6 +279,7 @@ def execute_training_job_sync(job: Any, queue_mgr: Any) -> None:
                 "use_native_resolution": req.use_native_resolution,
                 "native_image_size": native_wh,
                 "rect": use_rect,
+                **({"kpt_shape": counts_info["kpt_shape"], "kpt_names": counts_info.get("kpt_names", {})} if req.mode == "pose" and counts_info.get("kpt_shape") else {}),
             }
 
             def on_log_event(event: Dict[str, Any]) -> None:
@@ -430,6 +445,8 @@ def list_trained_models_service() -> List[Dict[str, Any]]:
             metrics = metadata.get("metrics", {})
             if mode == "segmentation":
                 map50_raw = metrics.get("metrics/mAP50(M)") or metrics.get("metrics/mAP50(B)") or metrics.get("map50")
+            elif mode == "pose":
+                map50_raw = metrics.get("metrics/mAP50(P)") or metrics.get("metrics/mAP50(B)") or metrics.get("map50")
             else:
                 map50_raw = metrics.get("metrics/mAP50(B)") or metrics.get("metrics/mAP50(M)") or metrics.get("map50")
 
@@ -439,7 +456,7 @@ def list_trained_models_service() -> List[Dict[str, Any]]:
                 map50 = round(float(map50_raw), 4)
                 map50_display = f"{round(map50 * 100, 1)}%"
 
-            mode_desc = "Segmentação" if mode == "segmentation" else ("Detecção" if mode == "detection" else mode.capitalize())
+            mode_desc = "Segmentação" if mode == "segmentation" else ("Pose" if mode == "pose" else ("Detecção" if mode == "detection" else mode.capitalize()))
             label_parts = [run_name, f"({mode_desc})"]
             if trained_at_short and trained_at_short != "-":
                 label_parts.append(f"• {trained_at_short}")
@@ -463,7 +480,8 @@ def list_trained_models_service() -> List[Dict[str, Any]]:
             models_list.append({
                 "id": f"{mode}/{run_name}",
                 "mode": mode,
-                "mode_label": "Detecção" if mode == "detection" else ("Segmentação" if mode == "segmentation" else mode.capitalize()),
+                "mode_label": "Detecção" if mode == "detection" else ("Segmentação" if mode == "segmentation" else ("Pose (Keypoints)" if mode == "pose" else mode.capitalize())),
+                "kpt_shape": metadata.get("kpt_shape"),
                 "run_name": run_name,
                 "framework": framework,
                 "model_base": model_base,
@@ -593,7 +611,7 @@ def get_model_details_service(mode: str, run_name: str) -> Optional[Dict[str, An
                             cleaned_row[clean_k] = clean_v
                     csv_rows.append(cleaned_row)
 
-                    for mkey in ("metrics/mAP50(B)", "metrics/mAP50(M)", "map50"):
+                    for mkey in ("metrics/mAP50(P)", "metrics/mAP50(M)", "metrics/mAP50(B)", "map50"):
                         if mkey in cleaned_row:
                             try:
                                 val = float(cleaned_row[mkey])
@@ -663,6 +681,7 @@ def get_model_details_service(mode: str, run_name: str) -> Optional[Dict[str, An
                         "results.png", "confusion_matrix.png", "confusion_matrix_normalized.png",
                         "boxpr_curve.png", "boxf1_curve.png", "boxp_curve.png", "boxr_curve.png",
                         "maskpr_curve.png", "maskf1_curve.png", "maskp_curve.png", "maskr_curve.png",
+                        "posepr_curve.png", "posef1_curve.png", "posep_curve.png", "poser_curve.png",
                     }:
                         plots.append(img_entry)
                     elif "label" in name_lower and "batch" not in name_lower:
@@ -680,9 +699,9 @@ def get_model_details_service(mode: str, run_name: str) -> Optional[Dict[str, An
             return (0, n)
         if "confusion_matrix" in n:
             return (1, n)
-        if "boxpr" in n or "maskpr" in n:
+        if "boxpr" in n or "maskpr" in n or "posepr" in n:
             return (2, n)
-        if "boxf1" in n or "maskf1" in n:
+        if "boxf1" in n or "maskf1" in n or "posef1" in n:
             return (3, n)
         return (4, n)
 
@@ -715,7 +734,8 @@ def get_model_details_service(mode: str, run_name: str) -> Optional[Dict[str, An
 
     return {
         "mode": safe_mode,
-        "mode_label": "Detecção" if safe_mode == "detection" else ("Segmentação" if safe_mode == "segmentation" else safe_mode.capitalize()),
+        "mode_label": "Detecção" if safe_mode == "detection" else ("Segmentação" if safe_mode == "segmentation" else ("Pose (Keypoints)" if safe_mode == "pose" else safe_mode.capitalize())),
+        "kpt_shape": metadata.get("kpt_shape"),
         "run_name": safe_run,
         "id": f"{safe_mode}/{safe_run}",
         "framework": metadata.get("framework", "yolo11"),
@@ -731,7 +751,9 @@ def get_model_details_service(mode: str, run_name: str) -> Optional[Dict[str, An
         "epochs": metadata.get("epochs", args_data.get("epochs", len(csv_rows))),
         "batch": metadata.get("batch", args_data.get("batch", "-")),
         "image_size": metadata.get("image_size", args_data.get("imgsz", "-")),
-        "best_map50": round(best_map50, 4) if best_map50 > 0 else (metadata.get("metrics", {}).get("metrics/mAP50(B)", "-")),
+        "best_map50": round(best_map50, 4) if best_map50 > 0 else (
+            metadata.get("metrics", {}).get("metrics/mAP50(P)" if safe_mode == "pose" else ("metrics/mAP50(M)" if safe_mode == "segmentation" else "metrics/mAP50(B)"), "-")
+        ),
         "best_epoch": best_epoch,
         "total_epochs_completed": len(csv_rows),
         "final_metrics": final_metrics,

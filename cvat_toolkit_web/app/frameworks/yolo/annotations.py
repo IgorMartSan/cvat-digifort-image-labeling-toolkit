@@ -12,6 +12,8 @@ class DatasetStats:
     empty_images: int
     rectangles: int
     polygons: int
+    skeletons: int
+    points: int
     labels: Dict[str, int]
     incompatible: Dict[str, int]
 
@@ -178,12 +180,130 @@ def clip_rectangle_to_rect(
     return [nx1 - rx1, ny1 - ry1, nx2 - rx1, ny2 - ry1]
 
 
+def bbox_from_keypoints(
+    keypoints: List[Tuple[float, float, int]],
+    width: Optional[float] = None,
+    height: Optional[float] = None,
+    min_pad: float = 6.0,
+) -> List[float]:
+    """Calcula a bounding box [x1, y1, x2, y2] envolvente dos keypoints ativos."""
+    active = [(float(x), float(y)) for x, y, v in keypoints if int(v) > 0]
+    if not active:
+        raise ValueError("A anotação de pose precisa de pelo menos um keypoint visível.")
+    xs = [p[0] for p in active]
+    ys = [p[1] for p in active]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    pad_x = max(min_pad, (max_x - min_x) * 0.08)
+    pad_y = max(min_pad, (max_y - min_y) * 0.08)
+
+    x1 = min_x - pad_x
+    x2 = max_x + pad_x
+    y1 = min_y - pad_y
+    y2 = max_y + pad_y
+    if width is not None:
+        x1 = max(0.0, min(float(width), x1))
+        x2 = max(0.0, min(float(width), x2))
+        if x2 <= x1:
+            x1 = max(0.0, x1 - 1.0)
+            x2 = min(float(width), x1 + 2.0)
+    if height is not None:
+        y1 = max(0.0, min(float(height), y1))
+        y2 = max(0.0, min(float(height), y2))
+        if y2 <= y1:
+            y1 = max(0.0, y1 - 1.0)
+            y2 = min(float(height), y1 + 2.0)
+    return [x1, y1, x2, y2]
+
+
+def pose_to_yolo(
+    bbox_points: Optional[Any],
+    keypoints: List[Tuple[float, float, int]],
+    width: int,
+    height: int,
+) -> List[float]:
+    """Converte bounding box + keypoints [(x, y, v), ...] para linha YOLO Pose normalizada."""
+    if not keypoints:
+        raise ValueError("Instância de pose sem keypoints.")
+    resolved_bbox = bbox_points if bbox_points is not None else bbox_from_keypoints(keypoints, width, height)
+    xc, yc, bw, bh = rectangle_to_yolo(resolved_bbox, width, height)
+    row: List[float] = [xc, yc, bw, bh]
+    for kx, ky, vis in keypoints:
+        v = int(vis)
+        if v <= 0:
+            row.extend([0.0, 0.0, 0.0])
+        else:
+            nx = max(0.0, min(float(width), float(kx))) / float(width)
+            ny = max(0.0, min(float(height), float(ky))) / float(height)
+            row.extend([nx, ny, float(v)])
+    return row
+
+
+def clip_pose_to_rect(
+    bbox_points: Optional[Any],
+    keypoints: List[Tuple[float, float, int]],
+    rx1: float,
+    ry1: float,
+    rx2: float,
+    ry2: float,
+    min_area_ratio: float = 0.15,
+) -> Optional[Tuple[List[float], List[Tuple[float, float, int]]]]:
+    """Recorta instância de pose para [rx1, ry1, rx2, ry2], mantendo visíveis apenas os keypoints internos."""
+    base_bbox = bbox_points if bbox_points is not None else bbox_from_keypoints(keypoints)
+    clipped_bbox = clip_rectangle_to_rect(base_bbox, rx1, ry1, rx2, ry2, min_area_ratio=min_area_ratio)
+    if clipped_bbox is None:
+        return None
+
+    clipped_kpts: List[Tuple[float, float, int]] = []
+    visible_count = 0
+    for kx, ky, vis in keypoints:
+        v = int(vis)
+        if v > 0 and rx1 <= float(kx) <= rx2 and ry1 <= float(ky) <= ry2:
+            clipped_kpts.append((float(kx) - rx1, float(ky) - ry1, v))
+            visible_count += 1
+        else:
+            clipped_kpts.append((0.0, 0.0, 0))
+
+    if visible_count == 0:
+        return None
+    return clipped_bbox, clipped_kpts
+
+
+def infer_flip_idx(kpt_names: List[str]) -> List[int]:
+    """Infere flip_idx se todos os pares esquerda/direita forem simétricos; caso contrário retorna []."""
+    if not kpt_names:
+        return []
+    lowered = [name.strip().lower() for name in kpt_names]
+    name_to_idx = {n: i for i, n in enumerate(lowered)}
+    swaps = [
+        ("left_", "right_"), ("_left", "_right"), ("left ", "right "), (" left", " right"),
+        ("l_", "r_"), ("_l", "_r"),
+        ("esq_", "dir_"), ("_esq", "_dir"), ("esquerda", "direita"), ("esquerdo", "direito"),
+    ]
+    flip_idx = list(range(len(lowered)))
+    found_pair = False
+    for i, name in enumerate(lowered):
+        for a, b in swaps:
+            partner = None
+            if a in name:
+                partner = name.replace(a, b, 1)
+            elif b in name:
+                partner = name.replace(b, a, 1)
+            if partner and partner != name:
+                if partner not in name_to_idx:
+                    return []
+                flip_idx[i] = name_to_idx[partner]
+                found_pair = True
+                break
+    return flip_idx if found_pair else []
+
+
 def analyze_annotations(annotations: Any, frame_count: int, label_names: Dict[int, str]) -> DatasetStats:
     shapes = shapes_from(annotations)
     frames = {int(_value(shape, "frame", -1)) for shape in shapes}
     labels: Counter[str] = Counter()
     incompatible: Counter[str] = Counter()
-    rectangles = polygons = 0
+    rectangles = polygons = skeletons = points = 0
 
     for shape in shapes:
         kind = str(_value(shape, "type", "unknown")).lower()
@@ -193,6 +313,10 @@ def analyze_annotations(annotations: Any, frame_count: int, label_names: Dict[in
             rectangles += 1
         elif kind == "polygon":
             polygons += 1
+        elif kind == "skeleton":
+            skeletons += 1
+        elif kind == "points":
+            points += 1
         else:
             incompatible[kind] += 1
 
@@ -207,6 +331,8 @@ def analyze_annotations(annotations: Any, frame_count: int, label_names: Dict[in
         empty_images=max(0, frame_count - len(frames)),
         rectangles=rectangles,
         polygons=polygons,
+        skeletons=skeletons,
+        points=points,
         labels=dict(labels),
         incompatible=dict(incompatible),
     )

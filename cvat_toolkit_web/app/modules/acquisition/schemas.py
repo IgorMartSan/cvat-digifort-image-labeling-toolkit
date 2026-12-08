@@ -54,6 +54,8 @@ class CreateWorkerRequest(BaseModel):
     filter_model_checkpoint: Optional[str] = Field(None, description="ID ou caminho do modelo treinado para filtrar frames")
     filter_labels: list[str] = Field(default_factory=list, description="Nomes das labels do modelo exigidas para aceitar o frame")
     filter_confidence: float = Field(0.50, ge=0.01, le=1.0, description="Limiar mínimo de confiança para detecção do filtro")
+    filter_roi: Optional[list[float]] = Field(None, description="ROI normalizada [x1,y1,x2,y2] para filtrar detecções")
+    filter_rois: list[list[float]] = Field(default_factory=list, description="Múltiplas ROIs normalizadas [x1,y1,x2,y2]")
     saved_config_id: Optional[str] = Field(None, description="ID do perfil salvo associado (para atualizar)")
     saved_config_name: Optional[str] = Field(None, description="Nome do perfil salvo")
     sync_pipeline: bool = Field(False, description="Compatibilidade legada")
@@ -98,3 +100,5 @@ class SaveAcquisitionConfigRequest(BaseModel):
     filter_model_checkpoint: Optional[str] = None
     filter_labels: list[str] = Field(default_factory=list)
     filter_confidence: float = Field(0.50, ge=0.01, le=1.0)
+    filter_roi: Optional[list[float]] = None
+    filter_rois: list[list[float]] = Field(default_factory=list)

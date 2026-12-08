@@ -188,6 +188,14 @@ def _normalize_saved_config_entry(
         filter_confidence = max(0.01, min(1.0, float(payload.get("filter_confidence") or 0.50)))
     except Exception:
         filter_confidence = 0.50
+    filter_rois = payload.get("filter_rois") or []
+    if not isinstance(filter_rois, list):
+        filter_rois = []
+    filter_rois = [box for box in filter_rois if isinstance(box, (list, tuple)) and len(box) == 4]
+    legacy_roi = payload.get("filter_roi")
+    if not filter_rois and isinstance(legacy_roi, (list, tuple)) and len(legacy_roi) == 4:
+        filter_rois = [list(legacy_roi)]
+    filter_roi = filter_rois[0] if len(filter_rois) == 1 else None
 
     entry: Dict[str, Any] = {
         "id": (profile_id or "").strip() or f"cfg_{uuid.uuid4().hex[:8]}",
@@ -221,6 +229,8 @@ def _normalize_saved_config_entry(
         "filter_model_checkpoint": filter_model_checkpoint,
         "filter_labels": filter_labels,
         "filter_confidence": filter_confidence,
+        "filter_roi": filter_roi,
+        "filter_rois": filter_rois,
         # Etapa 5: Lote & Coleta
         "capture_mode": "history" if payload.get("capture_mode") == "history" else "live",
         "start_date": payload.get("start_date") or None,
@@ -943,6 +953,8 @@ class AcquisitionWorkerConfig:
     filter_model_checkpoint: str = ""
     filter_labels: list[str] = field(default_factory=list)
     filter_confidence: float = 0.50
+    filter_roi: Optional[List[float]] = None
+    filter_rois: List[List[float]] = field(default_factory=list)
     sync_pipeline: bool = True
     auto_start: bool = True
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
@@ -1462,6 +1474,17 @@ class ActiveWorker:
             results = model.predict(source=rgb_img, conf=conf, verbose=False)
 
         detected_names: List[str] = []
+        configured_rois = getattr(self.config, "filter_rois", None) or []
+        legacy_roi = getattr(self.config, "filter_roi", None)
+        if not configured_rois and isinstance(legacy_roi, (list, tuple)) and len(legacy_roi) == 4:
+            configured_rois = [legacy_roi]
+        rois = []
+        for candidate in configured_rois:
+            if not isinstance(candidate, (list, tuple)) or len(candidate) != 4:
+                continue
+            box_roi = [max(0.0, min(1.0, float(v))) for v in candidate]
+            if box_roi[0] <= box_roi[2] and box_roi[1] <= box_roi[3]:
+                rois.append(box_roi)
         seen_det = set()
         for result in results or []:
             boxes = getattr(result, "boxes", None)
@@ -1469,6 +1492,14 @@ class ActiveWorker:
                 continue
             names_map = getattr(result, "names", None) or getattr(model, "names", {}) or {}
             for box in boxes:
+                if rois:
+                    xyxy = getattr(box, "xyxyn", None)
+                    if xyxy is None:
+                        continue
+                    coords = xyxy[0].tolist() if hasattr(xyxy[0], "tolist") else list(xyxy[0])
+                    # A detection passes if it intersects or touches any configured ROI.
+                    if not any(not (coords[2] < roi[0] or coords[0] > roi[2] or coords[3] < roi[1] or coords[1] > roi[3]) for roi in rois):
+                        continue
                 cls_id = int(box.cls.item())
                 if isinstance(names_map, list):
                     cname = str(names_map[cls_id]) if 0 <= cls_id < len(names_map) else str(cls_id)
@@ -1497,19 +1528,24 @@ class ActiveWorker:
         crop_box: Optional[Tuple[int, int, int, int]] = None,
     ) -> Tuple[str, List[str]]:
         """Prepara (valida/recorta), aplica filtro IA se habilitado e salva atomicamente."""
-        prepared = crop_and_prepare_image_bytes(raw_bytes, crop_box=crop_box)
-        if not prepared:
-            return "invalid", []
-
         if getattr(self.config, "model_filter_enabled", False):
             try:
-                matched, detected_names = self._passes_model_filter(prepared)
+                # The user draws the ROI on the original camera snapshot, so infer on
+                # the same full frame even when a separate output crop is configured.
+                inference_bytes = crop_and_prepare_image_bytes(raw_bytes)
+                if not inference_bytes:
+                    return "invalid", []
+                matched, detected_names = self._passes_model_filter(inference_bytes)
             except Exception as exc:
                 self.append_log(f"❌ Erro no filtro por modelo IA: {exc}")
                 self.last_status_message = f"Erro no filtro IA: {exc}"
                 return "filter_error", []
             if not matched:
                 return "ignored_filter", detected_names
+
+        prepared = crop_and_prepare_image_bytes(raw_bytes, crop_box=crop_box)
+        if not prepared:
+            return "invalid", []
 
         if not _write_atomic_bytes(target_path, prepared):
             return "invalid", []
@@ -1998,6 +2034,8 @@ class ActiveWorker:
             "filter_model_checkpoint": getattr(self.config, "filter_model_checkpoint", "") or "",
             "filter_labels": list(getattr(self.config, "filter_labels", []) or []),
             "filter_confidence": float(getattr(self.config, "filter_confidence", 0.50) or 0.50),
+            "filter_roi": getattr(self.config, "filter_roi", None),
+            "filter_rois": getattr(self.config, "filter_rois", []) or [],
             "filtered_ignored_count": self.filtered_ignored_count,
             "sync_pipeline": self.config.sync_pipeline,
             "auto_start": getattr(self.config, "auto_start", True),

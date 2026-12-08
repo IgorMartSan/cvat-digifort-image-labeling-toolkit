@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from typing import Optional
 from fastapi import APIRouter, Form, HTTPException, Query, Request
@@ -16,7 +17,7 @@ from app.core.acquisition_manager import (
     get_saved_camera_urls,
 )
 from app.core.config import Settings
-from app.core.cvat import list_organizations, list_projects
+from app.core.cvat import get_project_tasks_summary, list_organizations, list_projects
 from app.core.templates import templates
 from app.frameworks.yolo.trainer import list_available_models
 from app.modules.acquisition.schemas import (
@@ -35,6 +36,7 @@ from app.modules.acquisition.service import (
 )
 from app.modules.training.service import (
     group_models_by_project,
+    get_training_sample_frame_service,
     list_trained_models_service,
 )
 
@@ -119,6 +121,37 @@ async def get_model_labels_endpoint(model_checkpoint: str = Query(...)):
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Não foi possível carregar labels do modelo: {exc}")
+
+
+@router.get("/project-tasks")
+async def acquisition_project_tasks(project_id: int = Query(...)):
+    """Lista tasks e contagens para selecionar um frame de referência do projeto CVAT."""
+    try:
+        tasks = get_project_tasks_summary(project_id)
+        return JSONResponse({"success": True, "tasks": [
+            {"id": int(task["id"]), "name": str(task["name"]), "images_count": int(task.get("images_count", 0))}
+            for task in tasks if int(task.get("images_count", 0)) > 0
+        ]})
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Não foi possível listar as tasks do projeto: {exc}")
+
+
+@router.get("/project-frame")
+async def acquisition_project_frame(
+    project_id: int = Query(...),
+    task_id: int = Query(...),
+    frame_index: int = Query(0, ge=0),
+):
+    """Retorna um frame de referência, contando apenas imagens ativas da task."""
+    try:
+        result = get_training_sample_frame_service(project_id, [], task_id=task_id, frame_index=frame_index)
+        if not result.get("success"):
+            raise HTTPException(status_code=404, detail=result.get("error", "Frame não encontrado."))
+        return JSONResponse(result)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Não foi possível carregar o frame do projeto: {exc}")
 
 
 @router.get("/saved-urls")
@@ -285,6 +318,24 @@ async def create_worker_endpoint(request: Request):
             filter_confidence = max(0.01, min(1.0, float(filter_conf_raw))) if filter_conf_raw not in (None, "") else 0.50
         except Exception:
             filter_confidence = 0.50
+        filter_rois = []
+        try:
+            raw_rois = json.loads(str(form.get("filter_rois") or "[]"))
+            if isinstance(raw_rois, list):
+                for box in raw_rois:
+                    vals = [float(v) for v in box]
+                    if len(vals) == 4 and all(0 <= v <= 1 for v in vals) and vals[0] < vals[2] and vals[1] < vals[3]:
+                        filter_rois.append(vals)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            filter_rois = []
+        filter_roi = filter_rois[0] if len(filter_rois) == 1 else None
+        if not filter_rois:
+            try:
+                legacy_roi = [float(v) for v in str(form.get("filter_roi") or "").split(",")]
+                if len(legacy_roi) == 4 and all(0 <= v <= 1 for v in legacy_roi) and legacy_roi[0] < legacy_roi[2] and legacy_roi[1] < legacy_roi[3]:
+                    filter_roi, filter_rois = legacy_roi, [legacy_roi]
+            except (TypeError, ValueError):
+                pass
 
         cam_name = (form.get("camera_name") or "").strip()
         if not cam_name or cam_name == "camera_01":
@@ -335,6 +386,8 @@ async def create_worker_endpoint(request: Request):
             filter_model_checkpoint=filter_model_checkpoint,
             filter_labels=filter_labels,
             filter_confidence=filter_confidence,
+            filter_roi=filter_roi,
+            filter_rois=filter_rois,
             saved_config_id=(form.get("saved_config_id") or "").strip() or None,
             saved_config_name=(form.get("saved_config_name") or "").strip() or None,
             sync_pipeline=sync_pipeline,

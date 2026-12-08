@@ -285,3 +285,36 @@ def get_project_labels(project_id: int) -> Dict[int, str]:
         for lbl in project.get_labels():
             labels[int(lbl.id)] = str(lbl.name)
         return labels
+
+
+def extract_skeleton_schemas(raw_labels: Any) -> Dict[int, Dict[str, Any]]:
+    """Extrai metadados das labels de tipo 'skeleton' e suas sublabels ordenadas."""
+    schemas: Dict[int, Dict[str, Any]] = {}
+    for lbl in (raw_labels or []):
+        is_dict = isinstance(lbl, dict)
+        lid = int(lbl.get("id") if is_dict else getattr(lbl, "id"))
+        lname = str(lbl.get("name") if is_dict else getattr(lbl, "name", lid))
+        raw_type = lbl.get("type") if is_dict else getattr(lbl, "type", "")
+        ltype = str(getattr(raw_type, "value", raw_type) or "").lower()
+        raw_sublabels = lbl.get("sublabels") if is_dict else getattr(lbl, "sublabels", None)
+        sublabels_list: List[Dict[str, Any]] = []
+        for sl in (raw_sublabels or []):
+            sl_dict = isinstance(sl, dict)
+            sl_id = int(sl.get("id") if sl_dict else getattr(sl, "id"))
+            sl_name = str(sl.get("name") if sl_dict else getattr(sl, "name", sl_id))
+            sublabels_list.append({"id": sl_id, "name": sl_name})
+        if ltype == "skeleton" or sublabels_list:
+            schemas[lid] = {
+                "id": lid,
+                "name": lname,
+                "type": ltype or "skeleton",
+                "sublabels": sublabels_list,
+            }
+    return schemas
+
+
+def get_project_skeleton_schemas(project_id: int) -> Dict[int, Dict[str, Any]]:
+    """Retorna os schemas de skeletons (keypoints) cadastrados no projeto CVAT."""
+    with get_cvat_client() as client:
+        project = client.projects.retrieve(project_id)
+        return extract_skeleton_schemas(project.get_labels())

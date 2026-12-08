@@ -173,6 +173,8 @@ def create_worker_service(req: CreateWorkerRequest) -> Dict[str, Any]:
         filter_model_checkpoint=filter_model_checkpoint,
         filter_labels=filter_labels,
         filter_confidence=filter_confidence,
+        filter_roi=getattr(req, "filter_roi", None),
+        filter_rois=getattr(req, "filter_rois", []) or [],
         sync_pipeline=req.sync_pipeline,
     )
 

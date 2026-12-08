@@ -36,7 +36,7 @@
                         <select id="mode-select" class="form-select form-select-sm" style="width: auto; min-width: 220px; padding-right: 2.5rem !important;" onchange="applyModelFilters()">
                             <option value="all">Todas as Modalidades</option>
                             {% for m in modes %}
-                            <option value="{{ m }}">{% if m == 'detection' %}Detecção{% elif m == 'segmentation' %}Segmentação{% else %}{{ m|capitalize }}{% endif %}</option>
+                            <option value="{{ m }}">{% if m == 'detection' %}Detecção{% elif m == 'segmentation' %}Segmentação{% elif m == 'pose' %}Pose (Keypoints){% else %}{{ m|capitalize }}{% endif %}</option>
                             {% endfor %}
                         </select>
                     </div>
@@ -95,6 +95,10 @@
                                     {% elif m.mode == 'segmentation' %}
                                     <span class="badge bg-purple-subtle text-purple-emphasis border px-2 py-1" style="font-size: 0.75rem; background-color: #f3e8ff; color: #6b21a8;">
                                         🧩 Segmentação
+                                    </span>
+                                    {% elif m.mode == 'pose' %}
+                                    <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle px-2 py-1" style="font-size: 0.75rem;">
+                                        🦴 Pose{% if m.kpt_shape %} ({{ m.kpt_shape[0] }} pts){% endif %}
                                     </span>
                                     {% else %}
                                     <span class="badge-clean-neutral" style="font-size: 0.75rem;">{{ m.mode }}</span>

@@ -118,6 +118,9 @@ async def get_label_mapping_form(
                 "source_classes": options["source_classes"],
                 "destination_labels": options["destination_labels"],
                 "suggestions": options["suggestions"],
+                "model_mode": options.get("model_mode", "detection"),
+                "kpt_shape": options.get("kpt_shape"),
+                "dest_skeletons": options.get("dest_skeletons", {}),
             },
         )
     except Exception as exc:

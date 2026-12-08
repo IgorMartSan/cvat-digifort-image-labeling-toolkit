@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.core.config import APP_ROOT, LOGS_DIR
-from app.core.cvat import get_cvat_client, get_project_labels
+from app.core.cvat import get_cvat_client, get_project_labels, get_project_skeleton_schemas
 from app.core.events import sse_manager
 from app.frameworks.yolo.predictor import (
     YoloPredictor,
@@ -52,7 +52,21 @@ def get_mapping_options(model_checkpoint: str, destination_project_id: int) -> D
     model = predictor.load_model(ckpt_path)
     source_names: Dict[int, str] = {int(k): str(v) for k, v in model.names.items()}
 
+    model_mode = ckpt_path.parent.parent.name if ckpt_path.parent.parent.name in {"detection", "segmentation", "pose"} else "detection"
+    kpt_shape = None
+    metadata_file = ckpt_path.parent / "metadata.json"
+    if metadata_file.is_file():
+        try:
+            meta = json.loads(metadata_file.read_text(encoding="utf-8"))
+            model_mode = str(meta.get("mode") or model_mode)
+            kpt_shape = meta.get("kpt_shape")
+        except Exception:
+            pass
+    if kpt_shape is None and hasattr(model, "kpt_shape"):
+        kpt_shape = getattr(model, "kpt_shape", None)
+
     dest_labels = get_project_labels(destination_project_id)
+    dest_skeletons = get_project_skeleton_schemas(destination_project_id) if model_mode == "pose" else {}
     # dest_labels é {label_id: "nome"}
 
     # Tenta mapear automaticamente por nome exato (casefold)
@@ -72,6 +86,9 @@ def get_mapping_options(model_checkpoint: str, destination_project_id: int) -> D
         "source_classes": source_names,
         "destination_labels": dest_labels,
         "suggestions": mapping_suggestions,
+        "model_mode": model_mode,
+        "kpt_shape": kpt_shape,
+        "dest_skeletons": dest_skeletons,
     }
 
 
@@ -123,13 +140,20 @@ def execute_prediction_job_sync(job: Any, queue_mgr: Any) -> None:
         model = predictor.load_model(ckpt_path)
 
         metadata_file = ckpt_path.parent / "metadata.json"
-        mode = "detection"
+        mode = ckpt_path.parent.parent.name if ckpt_path.parent.parent.name in {"detection", "segmentation", "pose"} else "detection"
+        model_kpt_names: Optional[Dict[int, List[str]]] = None
         if metadata_file.is_file():
             try:
                 meta = json.loads(metadata_file.read_text(encoding="utf-8"))
-                mode = meta.get("mode", "detection")
+                mode = meta.get("mode", mode)
+                if isinstance(meta.get("kpt_names"), dict):
+                    model_kpt_names = {int(k): v for k, v in meta["kpt_names"].items() if str(k).isdigit()}
             except Exception:
                 pass
+        if model_kpt_names is None and isinstance(getattr(model, "kpt_names", None), dict):
+            model_kpt_names = {int(k): list(v) for k, v in model.kpt_names.items() if str(k).isdigit()}
+
+        dest_skeleton_schemas = get_project_skeleton_schemas(req.destination_project_id) if mode == "pose" else None
 
         total_accum = {"processed": 0, "objects": 0, "sent": 0, "failed": 0, "skipped": 0}
 
@@ -177,6 +201,8 @@ def execute_prediction_job_sync(job: Any, queue_mgr: Any) -> None:
                     max_instances_per_frame=getattr(req, "max_instances_per_frame", 0),
                     instance_limit_mode=getattr(req, "instance_limit_mode", "total"),
                     iou_threshold=getattr(req, "iou_threshold", 0.45),
+                    dest_skeleton_schemas=dest_skeleton_schemas,
+                    model_kpt_names=model_kpt_names,
                 )
 
                 # Atualiza o estágio do Job no CVAT para 'validation' (ou configurado)

@@ -30,6 +30,7 @@
             {"label": "Destino CVAT", "icon": "📁"},
             {"label": "Conexão Câmera", "icon": "🎥"},
             {"label": "Tratamento", "icon": "✂️"},
+            {"label": "Modelo", "icon": "🤖"},
             {"label": "Lote & Coleta", "icon": "⚙️"},
             {"label": "Revisão & Ativação", "icon": "🚀"}
         ], active_step=1, on_step_click="onStepperClick") }}
@@ -332,7 +333,7 @@
                         </div>
                         <span class="small text-muted font-monospace" id="test-meta"></span>
                     </div>
-                    <div class="text-center bg-dark p-2 rounded mb-3">
+                    <div class="text-center bg-dark p-2 rounded mb-3 position-relative" id="preview-stage">
                         <img id="preview-image" src="" alt="Snapshot Preview" class="img-fluid rounded border" style="max-height: 320px;">
                     </div>
 
@@ -474,7 +475,7 @@
                             👁️ Visualizar Resultado
                         </button>
                         <button type="button" class="btn btn-sm btn-primary px-3" onclick="goToStep(4)">
-                            Avançar para Lote &amp; Coleta ➔
+                            Avançar para Modelo ➔
                         </button>
                     </div>
                 </div>
@@ -495,11 +496,54 @@
             </div>
 
             <!-- ============================================================== -->
-            <!-- ETAPA 4: Política de Lote, Intervalo, PTZ & Modo Histórico     -->
+            <!-- ETAPA 4: Modelo e Área de Detecção                              -->
             <!-- ============================================================== -->
             <div class="card-neutral mb-4 p-3" id="step-4-card" style="display: none;">
+                <div class="d-flex align-items-center mb-2"><span class="step-header-tag">4</span><span class="fw-bold">Modelo e Área de Detecção</span></div>
+                <p class="text-muted small mb-3">Capture um frame atual da câmera e desenhe a boundbox diretamente na imagem. A coleta será aceita quando uma detecção cruzar ou encostar nessa área.</p>
+                <div class="p-3 bg-light rounded border">
+                    <div class="form-check form-switch mb-3">
+                        <input class="form-check-input" type="checkbox" name="model_filter_enabled" id="model_filter_enabled" value="true">
+                        <label class="form-check-label fw-bold small" for="model_filter_enabled">Coletar somente quando o modelo detectar objetos na área</label>
+                    </div>
+                    <div class="row g-2 mb-3">
+                        <div class="col-md-6"><label class="form-label small">Modelo (detecção, segmentação ou pose)</label>
+                            <select class="form-select form-select-sm" name="filter_model_checkpoint" id="filter_model_checkpoint" onchange="loadFilterModelLabels()">
+                                <option value="">Selecione um modelo</option>
+                                {% for group, models in filter_models_by_project.items() %}<optgroup label="{{ group }}">{% for m in models %}<option value="{{ m.id }}">{{ m.run_name or m.id }} ({{ m.mode_label or m.mode }})</option>{% endfor %}</optgroup>{% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-4"><label class="form-label small">Classes do modelo</label><div id="filter-labels-container" class="d-flex flex-wrap gap-2 p-2 bg-white rounded border small"><span class="text-muted">Selecione um modelo para carregar as classes.</span></div></div>
+                        <div class="col-md-2"><label class="form-label small">Confiança</label><input class="form-control form-control-sm" name="filter_confidence" id="filter_confidence" type="number" min="0.01" max="1" step="0.01" value="0.50"></div>
+                    </div>
+                    <input type="hidden" name="filter_rois" id="filter_rois" value="[]">
+                    <div class="d-flex flex-wrap gap-3 mb-2">
+                        <div class="form-check"><input class="form-check-input" type="radio" name="model_preview_source" id="model-source-camera" value="camera" checked onchange="onModelPreviewSourceChange()"><label class="form-check-label small" for="model-source-camera">Capturar frame da câmera</label></div>
+                        <div class="form-check"><input class="form-check-input" type="radio" name="model_preview_source" id="model-source-project" value="project" onchange="onModelPreviewSourceChange()"><label class="form-check-label small" for="model-source-project">Escolher imagem do projeto CVAT</label></div>
+                    </div>
+                    <div id="model-camera-source-panel"><button type="button" class="btn btn-sm btn-primary" id="btn-model-snapshot" onclick="captureModelSnapshot()">📷 Capturar imagem da câmera</button></div>
+                    <div id="model-project-source-panel" style="display:none;" class="row g-2 align-items-end">
+                        <div class="col-md-5"><label class="form-label small">Task do projeto selecionado</label><select class="form-select form-select-sm" id="model-project-task" onchange="onModelProjectTaskChange()"><option value="">Selecione uma task</option></select></div>
+                        <div class="col-md-4"><label class="form-label small">Imagem da task</label><div class="input-group input-group-sm"><button type="button" class="btn btn-outline-secondary" onclick="stepProjectFrame(-1)" aria-label="Imagem anterior">‹</button><input id="model-project-frame-index" type="number" min="1" value="1" class="form-control text-center" onchange="loadProjectFrame()"><button type="button" class="btn btn-outline-secondary" onclick="stepProjectFrame(1)" aria-label="Próxima imagem">›</button></div></div>
+                        <div class="col-md-3"><button type="button" class="btn btn-sm btn-outline-primary w-100" onclick="loadProjectFrame()">Carregar imagem</button></div>
+                        <div class="col-12 small text-muted" id="model-project-frame-status">Selecione uma task do projeto CVAT.</div>
+                    </div>
+                    <span id="filter-roi-status" class="small text-muted ms-2">Capture uma imagem para definir a área</span>
+                    <div id="model-preview-stage" class="text-center bg-dark rounded mt-3 p-2" style="display:none; position:relative;">
+                        <img id="model-preview-image" alt="Imagem capturada da câmera" class="img-fluid rounded" style="max-height:520px;">
+                        <canvas id="filter-roi-canvas" style="display:none; position:absolute; cursor:crosshair;"></canvas>
+                    </div>
+                    <div class="small text-muted mt-2">Botão direito: arraste na imagem para criar uma boundbox. Botão esquerdo: clique em uma boundbox para apagá-la.</div>
+                </div>
+                <div class="d-flex justify-content-between mt-4">
+                    <button type="button" class="btn btn-sm btn-outline-secondary" onclick="goToStep(3)">⬅ Voltar</button>
+                    <button type="button" class="btn btn-sm btn-primary" onclick="goToStep(5)">Avançar para Lote &amp; Coleta ➔</button>
+                </div>
+            </div>
+
+            <div class="card-neutral mb-4 p-3" id="step-5-card" style="display: none;">
                 <div class="d-flex align-items-center mb-2">
-                    <span class="step-header-tag">4</span>
+                    <span class="step-header-tag">5</span>
                     <span class="fw-bold">Coleta, Posicionamento & Histórico</span>
                 </div>
                 <p class="text-muted small mb-3">
@@ -805,21 +849,21 @@
                 </div>
 
                 <div class="d-flex justify-content-between mt-4">
-                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(3)">
+                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(4)">
                         ⬅ Voltar
                     </button>
-                    <button type="button" class="btn btn-sm btn-primary px-3" onclick="goToStep(5)">
+                    <button type="button" class="btn btn-sm btn-primary px-3" onclick="goToStep(6)">
                         Avançar para Revisão & Ativação ➔
                     </button>
                 </div>
             </div>
 
             <!-- ============================================================== -->
-            <!-- ETAPA 5: Revisão, Nomenclatura das Tasks & Ativação            -->
+            <!-- ETAPA 6: Revisão, Nomenclatura das Tasks & Ativação            -->
             <!-- ============================================================== -->
-            <div class="card-neutral mb-4 p-3" id="step-5-card" style="display: none;">
+            <div class="card-neutral mb-4 p-3" id="step-6-card" style="display: none;">
                 <div class="d-flex align-items-center mb-2">
-                    <span class="step-header-tag">5</span>
+                    <span class="step-header-tag">6</span>
                     <span class="fw-bold">Revisão & Inicialização</span>
                 </div>
                 <p class="text-muted small mb-3">
@@ -902,7 +946,7 @@
 
 
                 <div class="d-flex justify-content-between">
-                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(4)">
+                    <button type="button" class="btn btn-sm btn-outline-secondary px-3" onclick="goToStep(5)">
                         ⬅ Voltar
                     </button>
                     <button type="submit" class="btn btn-primary px-4 d-flex align-items-center gap-2">
@@ -1012,6 +1056,9 @@
     let lastSnapshotWidth = 0;
     let lastSnapshotHeight = 0;
     let cropPositionConfirmed = false;
+    let filterRoiBoxes = [];
+    let selectedFilterRoi = -1;
+    let filterLabelsRequestId = 0;
     let modalCropX = 0;
     let modalCropY = 0;
     let savedConfigsList = {{ (saved_configs or [])|tojson|safe }};
@@ -1019,7 +1066,7 @@
 
     function goToStep(step) {
         currentStep = step;
-        for (let i = 1; i <= 5; i++) {
+        for (let i = 1; i <= 6; i++) {
             const card = document.getElementById(`step-${i}-card`);
             const nav = document.getElementById(`step-nav-${i}`);
             const arrow = document.getElementById(`step-arrow-${i}`);
@@ -1112,6 +1159,7 @@
             onExistingProjectSelected();
         } else {
             onNewProjectInput();
+            if (document.getElementById('model-source-project')?.checked) loadModelProjectTasks();
         }
         updateSummary();
     }
@@ -1131,6 +1179,7 @@
         } else {
             if (formProjName) formProjName.value = '';
         }
+        if (document.getElementById('model-source-project')?.checked) loadModelProjectTasks();
         updateSummary();
     }
 
@@ -1397,6 +1446,180 @@
         } catch (err) {
             console.error('Erro ao atualizar histórico:', err);
         }
+    }
+
+    async function loadFilterModelLabels(selectedNames = []) {
+        const checkpoint = document.getElementById('filter_model_checkpoint')?.value;
+        const container = document.getElementById('filter-labels-container');
+        const requestId = ++filterLabelsRequestId;
+        if (!checkpoint) { container.innerHTML = '<span class="text-muted">Selecione um modelo para carregar as classes.</span>'; return; }
+        container.innerHTML = '<span class="text-muted">Carregando classes do modelo...</span>';
+        try {
+            const resp = await fetch(`/acquisition/model-labels?model_checkpoint=${encodeURIComponent(checkpoint)}`);
+            const data = await resp.json();
+            if (requestId !== filterLabelsRequestId) return;
+            if (!resp.ok || !Array.isArray(data.labels)) throw new Error(data.detail || 'Falha ao carregar classes.');
+            const wanted = new Set((selectedNames || []).map(name => String(name).trim().toLocaleLowerCase()));
+            container.replaceChildren();
+            data.labels.forEach((item, index) => {
+                const label = document.createElement('label');
+                label.className = 'form-check form-check-inline m-0 px-2 py-1 border rounded bg-light';
+                const checkbox = document.createElement('input');
+                checkbox.className = 'form-check-input me-1'; checkbox.type = 'checkbox'; checkbox.name = 'filter_labels';
+                checkbox.value = item.name; checkbox.id = `filter-class-${index}`;
+                checkbox.checked = wanted.has(String(item.name).trim().toLocaleLowerCase());
+                const text = document.createElement('span'); text.className='form-check-label'; text.textContent=item.name;
+                label.htmlFor=checkbox.id; label.append(checkbox, text); container.appendChild(label);
+            });
+            if (!data.labels.length) container.innerHTML = '<span class="text-muted">Este modelo não possui classes.</span>';
+        } catch (err) {
+            if (requestId === filterLabelsRequestId) container.innerHTML = `<span class="text-danger">${err.message}</span>`;
+        }
+    }
+
+    function onModelPreviewSourceChange() {
+        const fromProject = document.getElementById('model-source-project')?.checked;
+        document.getElementById('model-camera-source-panel').style.display = fromProject ? 'none' : 'block';
+        document.getElementById('model-project-source-panel').style.display = fromProject ? 'flex' : 'none';
+        if (fromProject) loadModelProjectTasks();
+    }
+
+    async function loadModelProjectTasks() {
+        const projectId = document.getElementById('cvat_project_id')?.value;
+        const taskSelect = document.getElementById('model-project-task');
+        const status = document.getElementById('model-project-frame-status');
+        taskSelect.innerHTML = '<option value="">Carregando tasks...</option>';
+        if (!projectId) {
+            taskSelect.innerHTML = '<option value="">Selecione um projeto existente</option>';
+            status.innerText = 'A escolha de imagens exige um projeto CVAT existente.';
+            return;
+        }
+        try {
+            const resp = await fetch(`/acquisition/project-tasks?project_id=${encodeURIComponent(projectId)}`);
+            const data = await resp.json();
+            if (!resp.ok || !data.success) throw new Error(data.detail || 'Falha ao listar tasks.');
+            taskSelect.innerHTML = '<option value="">Selecione uma task</option>';
+            (data.tasks || []).forEach(task => {
+                const option = document.createElement('option'); option.value = task.id;
+                option.dataset.count = task.images_count;
+                option.textContent = `${task.name} (#${task.id}) • ${task.images_count} imagens`;
+                taskSelect.appendChild(option);
+            });
+            status.innerText = data.tasks?.length ? 'Selecione uma task para abrir sua primeira imagem.' : 'O projeto não possui imagens ativas.';
+        } catch (err) {
+            taskSelect.innerHTML = '<option value="">Erro ao carregar tasks</option>';
+            status.innerText = err.message;
+        }
+    }
+
+    function onModelProjectTaskChange() {
+        const option = document.getElementById('model-project-task')?.selectedOptions?.[0];
+        const count = parseInt(option?.dataset.count || '0', 10);
+        const input = document.getElementById('model-project-frame-index');
+        input.min = '1'; input.max = String(Math.max(count, 1)); input.value = '1';
+        if (count) loadProjectFrame();
+    }
+
+    function stepProjectFrame(delta) {
+        const input = document.getElementById('model-project-frame-index');
+        const count = parseInt(input.max || '1', 10);
+        input.value = String(Math.min(count, Math.max(1, parseInt(input.value || '1', 10) + delta)));
+        loadProjectFrame();
+    }
+
+    async function loadProjectFrame() {
+        const projectId = document.getElementById('cvat_project_id')?.value;
+        const taskId = document.getElementById('model-project-task')?.value;
+        const input = document.getElementById('model-project-frame-index');
+        const status = document.getElementById('model-project-frame-status');
+        const count = parseInt(input.max || '1', 10);
+        if (!projectId || !taskId) return;
+        const index = Math.min(count, Math.max(1, parseInt(input.value || '1', 10)));
+        input.value = String(index);
+        status.innerText = 'Carregando imagem do CVAT...';
+        try {
+            const resp = await fetch(`/acquisition/project-frame?project_id=${encodeURIComponent(projectId)}&task_id=${encodeURIComponent(taskId)}&frame_index=${index - 1}`);
+            const data = await resp.json();
+            if (!resp.ok || !data.success || !data.image_base64) throw new Error(data.detail || data.error || 'Não foi possível abrir a imagem.');
+            showModelReferenceImage(data.image_base64, `Task #${data.task_id} • frame ${index}/${count} (${data.width}×${data.height})`);
+            status.innerText = `Task ${data.task_name} • imagem ${index} de ${count}`;
+        } catch (err) { status.innerText = err.message; }
+    }
+
+    function showModelReferenceImage(dataUrl, label) {
+        const img = document.getElementById('model-preview-image');
+        // Activate the transparent canvas even when there are no existing boxes,
+        // so the first right-button drag can create one.
+        img.onload = () => startFilterRoiDraw();
+        img.src = dataUrl;
+        document.getElementById('model-preview-stage').style.display = 'block';
+        document.getElementById('filter-roi-status').innerText = `${label} • ${filterRoiBoxes.length} boundbox(es) mantida(s)`;
+    }
+
+    async function captureModelSnapshot() {
+        const btn = document.getElementById('btn-model-snapshot');
+        const url = (document.getElementById('direct_url')?.value || '').trim();
+        if (!url) { if (window.showSystemAlert) window.showSystemAlert('Informe a câmera na etapa Conexão Câmera antes de capturar.', 'Câmera não informada'); return; }
+        btn.disabled = true; btn.innerText = '⏳ Capturando...';
+        const drawingCanvas = document.getElementById('filter-roi-canvas');
+        drawingCanvas.style.display = 'none';
+        drawingCanvas.getContext('2d').clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
+        try {
+            const response = await fetch('/acquisition/test-snapshot', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({direct_url:url, camera_name:resolveAutoCameraName()})});
+            const data = await response.json();
+            if (!response.ok || !data.success || !data.preview_base64) throw new Error(data.error || data.detail || 'Não foi possível capturar o frame da câmera.');
+            showModelReferenceImage(data.preview_base64, `Frame da câmera (${data.width || '?'}×${data.height || '?'})`);
+        } catch (err) {
+            if (window.showSystemAlert) window.showSystemAlert(err.message, 'Falha na captura'); else alert(err.message);
+        } finally { btn.disabled = false; btn.innerText = '📷 Capturar imagem da câmera'; }
+    }
+
+    function startFilterRoiDraw() {
+        const img = document.getElementById('model-preview-image');
+        const canvas = document.getElementById('filter-roi-canvas');
+        const stage = document.getElementById('model-preview-stage');
+        if (!img?.complete || !img.naturalWidth) {
+            if (window.showSystemAlert) window.showSystemAlert('Teste a conexão para carregar um snapshot antes de desenhar a área.', 'Snapshot necessário');
+            return;
+        }
+        const ir = img.getBoundingClientRect(), sr = stage.getBoundingClientRect();
+        canvas.width = Math.round(ir.width); canvas.height = Math.round(ir.height);
+        canvas.style.left = `${ir.left - sr.left}px`; canvas.style.top = `${ir.top - sr.top}px`;
+        canvas.style.width = `${ir.width}px`; canvas.style.height = `${ir.height}px`;
+        canvas.style.display = 'block'; canvas.style.margin = '0'; canvas.style.pointerEvents = 'auto';
+        const ctx = canvas.getContext('2d');
+        const drawBoxes = (preview = null) => {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            filterRoiBoxes.forEach((box, index) => {
+                const x=box[0]*canvas.width, y=box[1]*canvas.height, w=(box[2]-box[0])*canvas.width, h=(box[3]-box[1])*canvas.height;
+                ctx.fillStyle = index === selectedFilterRoi ? 'rgba(255,190,0,.2)' : 'rgba(0,255,140,.13)';
+                ctx.strokeStyle = index === selectedFilterRoi ? '#ffbf00' : '#00ff8c'; ctx.lineWidth=2;
+                ctx.fillRect(x,y,w,h); ctx.strokeRect(x,y,w,h);
+            });
+            if (preview) { const {x,y,w,h}=preview; ctx.fillStyle='rgba(0,180,255,.16)';ctx.strokeStyle='#00b4ff';ctx.lineWidth=2;ctx.fillRect(x,y,w,h);ctx.strokeRect(x,y,w,h); }
+        };
+        drawBoxes();
+        let start = null;
+        const boxAt = (x,y) => filterRoiBoxes.findIndex(b => x >= b[0]*canvas.width && x <= b[2]*canvas.width && y >= b[1]*canvas.height && y <= b[3]*canvas.height);
+        canvas.oncontextmenu = e => e.preventDefault();
+        canvas.onpointerdown = e => {
+            const r=canvas.getBoundingClientRect(), x=e.clientX-r.left,y=e.clientY-r.top;
+            const hit=boxAt(x,y);
+            if (e.button === 0) {
+                if (hit >= 0) { filterRoiBoxes.splice(hit, 1); selectedFilterRoi=-1; syncFilterRois(); drawBoxes(); }
+                return;
+            }
+            if (e.button !== 2) return;
+            e.preventDefault(); start={x,y}; selectedFilterRoi=-1; canvas.setPointerCapture(e.pointerId);
+        };
+        canvas.onpointermove = e => { if(!start)return; const r=canvas.getBoundingClientRect(), x=e.clientX-r.left,y=e.clientY-r.top; drawBoxes({x:Math.min(start.x,x),y:Math.min(start.y,y),w:Math.abs(x-start.x),h:Math.abs(y-start.y)}); };
+        canvas.onpointerup = e => { if(!start)return; const r=canvas.getBoundingClientRect(), x=e.clientX-r.left,y=e.clientY-r.top; if(Math.abs(x-start.x)>4 && Math.abs(y-start.y)>4){filterRoiBoxes.push([Math.min(start.x,x)/canvas.width,Math.min(start.y,y)/canvas.height,Math.max(start.x,x)/canvas.width,Math.max(start.y,y)/canvas.height]);selectedFilterRoi=filterRoiBoxes.length-1;syncFilterRois();} start=null;drawBoxes(); };
+        window.onkeydown = null;
+    }
+
+    function syncFilterRois() {
+        document.getElementById('filter_rois').value = JSON.stringify(filterRoiBoxes);
+        document.getElementById('filter-roi-status').innerText = filterRoiBoxes.length ? `${filterRoiBoxes.length} boundbox(es) definida(s)` : 'Nenhuma boundbox definida';
     }
 
     async function testSnapshot() {
@@ -2738,16 +2961,28 @@
             }
         }
 
+        if (document.getElementById('model_filter_enabled')?.checked) {
+            const modelId = document.getElementById('filter_model_checkpoint')?.value;
+            const labels = Array.from(document.querySelectorAll('input[name="filter_labels"]:checked')).map(el => el.value);
+            let rois = [];
+            try { rois = JSON.parse(document.getElementById('filter_rois')?.value || '[]'); } catch (_) {}
+            if (!modelId || !labels.length || !Array.isArray(rois) || !rois.length) {
+                goToStep(4);
+                if (window.showSystemAlert) window.showSystemAlert('Escolha o modelo, confirme as classes, capture uma imagem da câmera e desenhe a boundbox na etapa Modelo.', 'Configuração do modelo incompleta');
+                return false;
+            }
+        }
+
         const isHistory = document.getElementById('capture_mode_history')?.checked;
         const startVal = document.getElementById('start_date')?.value;
         const endVal = document.getElementById('end_date')?.value;
         if (isHistory && !startVal) {
-            goToStep(4);
+            goToStep(5);
             if (window.showSystemAlert) window.showSystemAlert('No modo de gravações históricas, informe a Data e Hora de Início.', 'Data Inicial Ausente');
             return false;
         }
         if (isHistory && startVal && endVal && new Date(endVal).getTime() <= new Date(startVal).getTime()) {
-            goToStep(4);
+            goToStep(5);
             if (window.showSystemAlert) window.showSystemAlert('A Data e Hora Final deve ser posterior à Data e Hora de Início.', 'Período Inválido');
             return false;
         }
@@ -2756,19 +2991,19 @@
             const minsVal = parseInt(document.getElementById('interval_minutes_clock')?.value || '', 10);
             const secsVal = parseInt(document.getElementById('interval_seconds_clock')?.value || '', 10);
             if (isNaN(minsVal) || minsVal < 1 || minsVal > 60) {
-                goToStep(4);
+                goToStep(5);
                 if (window.showSystemAlert) window.showSystemAlert('No modo Múltiplos no Relógio, informe o múltiplo dos minutos entre 1 e 60.', 'Minuto Inválido');
                 return false;
             }
             if (isNaN(secsVal) || secsVal < 1 || secsVal > 60) {
-                goToStep(4);
+                goToStep(5);
                 if (window.showSystemAlert) window.showSystemAlert('No modo Múltiplos no Relógio, informe o múltiplo dos segundos entre 1 e 60 (padrão 60).', 'Segundo Inválido');
                 return false;
             }
         } else {
             const secVal = parseInt(document.getElementById('interval_seconds_fixed')?.value || '', 10);
             if (isNaN(secVal) || secVal < 1) {
-                goToStep(4);
+                goToStep(5);
                 if (window.showSystemAlert) window.showSystemAlert('Informe um tempo em segundos maior ou igual a 1.', 'Intervalo Inválido');
                 return false;
             }
@@ -2934,6 +3169,18 @@
             cropPositionConfirmed = false;
         }
         onCropEnabledToggle();
+        const modelFilter = document.getElementById('model_filter_enabled');
+        if (modelFilter) modelFilter.checked = !!cfg.model_filter_enabled;
+        const modelSelect = document.getElementById('filter_model_checkpoint');
+        if (modelSelect) modelSelect.value = cfg.filter_model_checkpoint || '';
+        if (modelSelect?.value) loadFilterModelLabels(Array.isArray(cfg.filter_labels) ? cfg.filter_labels : []);
+        const confInput = document.getElementById('filter_confidence');
+        if (confInput) confInput.value = cfg.filter_confidence || 0.50;
+        filterRoiBoxes = Array.isArray(cfg.filter_rois) ? cfg.filter_rois.map(box => box.map(Number)) : (Array.isArray(cfg.filter_roi) ? [cfg.filter_roi.map(Number)] : []);
+        selectedFilterRoi = -1;
+        syncFilterRois();
+        const roiStatus = document.getElementById('filter-roi-status');
+        if (roiStatus) roiStatus.innerText = filterRoiBoxes.length ? `${filterRoiBoxes.length} boundbox(es) salva(s); capture imagem para visualizar` : 'Nenhuma boundbox definida';
 
         // 4. Etapa 4: Lote, Intervalo, Datas & PTZ
         const isHist = cfg.capture_mode === 'history';
@@ -3047,6 +3294,11 @@
             crop_height: cropEnabled ? parseInt(document.getElementById('crop_height')?.value || '640', 10) : null,
             crop_x: cropEnabled ? parseInt(document.getElementById('crop_x')?.value || '0', 10) : null,
             crop_y: cropEnabled ? parseInt(document.getElementById('crop_y')?.value || '0', 10) : null,
+            model_filter_enabled: !!document.getElementById('model_filter_enabled')?.checked,
+            filter_model_checkpoint: document.getElementById('filter_model_checkpoint')?.value || null,
+            filter_labels: Array.from(document.querySelectorAll('input[name="filter_labels"]:checked')).map(el => el.value),
+            filter_confidence: parseFloat(document.getElementById('filter_confidence')?.value || '0.50'),
+            filter_rois: (() => { try { return JSON.parse(document.getElementById('filter_rois')?.value || '[]'); } catch (_) { return []; } })(),
             capture_mode: document.getElementById('capture_mode_history')?.checked ? 'history' : 'live',
             start_date: document.getElementById('start_date')?.value || null,
             end_date: document.getElementById('end_date')?.value || null,

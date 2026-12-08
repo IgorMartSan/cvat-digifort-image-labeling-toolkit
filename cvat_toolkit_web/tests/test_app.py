@@ -1302,6 +1302,290 @@ class TestCvatToolkitWebApp(unittest.TestCase):
         self.assertIn("Sem classe / vazias:", r_train_cfg.text)
         self.assertIn("carro:", r_train_cfg.text)
 
+    def test_pose_training_dataset_clipping_and_trainer_weights(self):
+        """Valida coleta de skeletons/points, dataset YOLO Pose, clipping ROI, verify_image_label e pesos -pose.pt."""
+        import io
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from ultralytics.data.utils import verify_image_label
+
+        from app.frameworks import PREDICTORS, TRAINERS
+        from app.frameworks.yolo.annotations import analyze_annotations, clip_pose_to_rect, infer_flip_idx
+        from app.frameworks.yolo.dataset import build_yolo_dataset, collect_task_items
+        from app.frameworks.yolo.trainer import YoloTrainer
+        from app.modules.training.schemas import StartTrainRequest
+
+        self.assertIn("pose", TRAINERS["yolo26"].supported_modes)
+        self.assertIn("pose", PREDICTORS["yolo26"].supported_modes)
+
+        req = StartTrainRequest(
+            project_id=1,
+            task_ids=[10],
+            mode="pose",
+            model_name="yolo26n",
+            framework="yolo26",
+        )
+        self.assertEqual(req.mode, "pose")
+
+        # 1. Verifica infer_flip_idx (simétrico vs assimétrico)
+        self.assertEqual(infer_flip_idx(["nose", "left_eye", "right_eye"]), [0, 2, 1])
+        self.assertEqual(infer_flip_idx(["ponto_a", "ponto_b", "ponto_c"]), [])
+
+        # 2. Verifica analyze_annotations contando skeleton e points
+        stats = analyze_annotations(
+            {
+                "shapes": [
+                    {"frame": 0, "type": "skeleton", "label_id": 10},
+                    {"frame": 1, "type": "points", "label_id": 11, "points": [10, 20]},
+                ]
+            },
+            frame_count=3,
+            label_names={10: "pessoa", 11: "chave"},
+        )
+        self.assertEqual(stats.skeletons, 1)
+        self.assertEqual(stats.points, 1)
+        self.assertEqual(stats.incompatible, {})
+
+        # 3. Verifica collect_task_items com skeletons do CVAT (incluindo frame deletado)
+        img = Image.new("RGB", (640, 480), color=(30, 60, 90))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        raw_bytes = buf.getvalue()
+
+        skeleton_schemas = {
+            10: {
+                "id": 10,
+                "name": "equipamento",
+                "type": "skeleton",
+                "sublabels": [
+                    {"id": 101, "name": "base"},
+                    {"id": 102, "name": "meio"},
+                    {"id": 103, "name": "ponta"},
+                ],
+            }
+        }
+        task = MagicMock()
+        task.id = 55
+        meta = MagicMock()
+        meta.size = 4
+        meta.deleted_frames = [2]
+        task.get_meta.return_value = meta
+        task.get_annotations.return_value = {
+            "shapes": [
+                {
+                    "frame": f,
+                    "type": "skeleton",
+                    "label_id": 10,
+                    "group": 0,
+                    "elements": [
+                        {"type": "points", "label_id": 101, "points": [100.0, 100.0], "occluded": False, "outside": False},
+                        {"type": "points", "label_id": 102, "points": [200.0, 200.0], "occluded": True, "outside": False},
+                        {"type": "points", "label_id": 103, "points": [300.0, 250.0], "occluded": False, "outside": True},
+                    ],
+                }
+                for f in (0, 1, 2, 3)
+            ]
+        }
+
+        with patch("app.frameworks.yolo.dataset.get_cached_frame_bytes", return_value=raw_bytes):
+            items = collect_task_items(task, mode="pose", skeleton_schemas=skeleton_schemas)
+
+        self.assertEqual([it["frame"] for it in items], [0, 1, 3])
+        self.assertEqual(items[0]["objects"][0]["keypoints"], [(100.0, 100.0, 2), (200.0, 200.0, 1), (0.0, 0.0, 0)])
+
+        # 4. Verifica clipping de pose para ROI
+        clipped = clip_pose_to_rect(
+            [80.0, 80.0, 320.0, 280.0],
+            [(100.0, 100.0, 2), (200.0, 200.0, 1), (500.0, 400.0, 2)],
+            50, 50, 350, 350,
+        )
+        self.assertIsNotNone(clipped)
+        self.assertEqual(clipped[1], [(50.0, 50.0, 2), (150.0, 150.0, 1), (0.0, 0.0, 0)])
+
+        # 5. Verifica build_yolo_dataset para pose e validação com verify_image_label do Ultralytics
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "pose_ds"
+            yaml_path, summary = build_yolo_dataset(
+                items=items,
+                mode="pose",
+                label_names={10: "equipamento"},
+                output_dir=out_dir,
+            )
+            self.assertEqual(summary["kpt_shape"], [3, 3])
+            yaml_txt = yaml_path.read_text(encoding="utf-8")
+            self.assertIn("kpt_shape: [3, 3]", yaml_txt)
+            self.assertIn("kpt_names:", yaml_txt)
+            self.assertIn("- \"base\"", yaml_txt)
+
+            train_imgs = list((out_dir / "images" / "train").glob("*.jpg"))
+            train_lbls = list((out_dir / "labels" / "train").glob("*.txt"))
+            self.assertTrue(train_imgs and train_lbls)
+            res_verify = verify_image_label((str(train_imgs[0]), str(train_lbls[0]), "", True, 1, 3, 3, False))
+            self.assertIsNotNone(res_verify[0], f"Ultralytics rejeitou label pose: {res_verify[9]}")
+            self.assertEqual(res_verify[8], 0)  # nc (corrupt) == 0
+
+        # 6. Verifica resolução de pesos '-pose.pt' no YoloTrainer.train
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_result = MagicMock()
+            fake_save_dir = Path(tmp) / "train_out"
+            (fake_save_dir / "weights").mkdir(parents=True)
+            (fake_save_dir / "weights" / "best.pt").write_bytes(b"weights")
+            fake_result.save_dir = str(fake_save_dir)
+            fake_result.results_dict = {"metrics/mAP50(P)": 0.91, "metrics/mAP50(B)": 0.95}
+
+            fake_yolo_instance = MagicMock()
+            fake_yolo_instance.train.return_value = fake_result
+
+            out_dir_train = Path(tmp) / "out"
+            out_dir_train.mkdir(parents=True, exist_ok=True)
+            with patch("ultralytics.YOLO", return_value=fake_yolo_instance) as mock_yolo_cls:
+                trainer = YoloTrainer()
+                ckpt = trainer.train(
+                    dataset_info={"yaml_path": Path(tmp) / "dataset.yaml", "counts": {"kpt_shape": [3, 3]}},
+                    mode="pose",
+                    epochs=5,
+                    batch=4,
+                    image_size=640,
+                    device="cpu",
+                    output_dir=out_dir_train,
+                    metadata={"model_name": "yolo26n", "framework": "yolo26"},
+                    model_name="yolo26n",
+                )
+            self.assertTrue(ckpt.is_file())
+            self.assertTrue(str(mock_yolo_cls.call_args[0][0]).endswith("yolo26n-pose.pt"))
+
+    def test_pose_prediction_auto_annotation_skeleton_and_points(self):
+        """Valida auto-anotação Pose enviando skeleton nativo ao CVAT e fallback para points."""
+        import io
+        import torch
+        from PIL import Image
+        from app.frameworks.yolo.predictor import YoloPredictor, predict_task
+
+        img = Image.new("RGB", (200, 200))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        fake_bytes = buf.getvalue()
+
+        box = MagicMock()
+        box.cls.item.return_value = 0
+        box.conf.item.return_value = 0.92
+        box.xyxy = torch.tensor([[20.0, 20.0, 120.0, 140.0]])
+
+        kpts = MagicMock()
+        kpts.xy = torch.tensor([[[40.0, 50.0], [80.0, 90.0], [0.0, 0.0]]])
+        kpts.conf = torch.tensor([[0.95, 0.88, 0.05]])
+
+        res_mock = MagicMock()
+        res_mock.boxes = [box]
+        res_mock.keypoints = kpts
+        res_mock.names = {0: "equipamento"}
+
+        model = MagicMock()
+        model.predict.return_value = [res_mock]
+
+        # 1. Testa predict_frame em modo pose
+        predictor = YoloPredictor()
+        frame_preds = predictor.predict_frame(model, fake_bytes, mode="pose", confidence=0.5)
+        self.assertEqual(len(frame_preds), 1)
+        self.assertEqual(frame_preds[0]["type"], "pose")
+        self.assertEqual(len(frame_preds[0]["keypoints"]), 3)
+
+        # 2. Testa predict_task enviando skeleton com elements quando destino é skeleton
+        task = MagicMock()
+        task.id = 77
+        meta = MagicMock()
+        meta.size = 1
+        meta.deleted_frames = []
+        task.get_meta.return_value = meta
+        task.get_annotations.return_value = {"shapes": [], "tags": [], "tracks": []}
+
+        dest_skeletons = {
+            500: {
+                "id": 500,
+                "name": "equipamento",
+                "type": "skeleton",
+                "sublabels": [
+                    {"id": 501, "name": "base"},
+                    {"id": 502, "name": "meio"},
+                    {"id": 503, "name": "ponta"},
+                ],
+            }
+        }
+        with patch("app.frameworks.yolo.predictor.get_cached_frame_bytes", return_value=fake_bytes):
+            counts = predict_task(
+                task=task,
+                model=model,
+                mode="pose",
+                class_map={0: 500},
+                threshold=0.40,
+                dest_skeleton_schemas=dest_skeletons,
+                model_kpt_names={0: ["base", "meio", "ponta"]},
+            )
+        self.assertEqual(counts["sent"], 1)
+        sent_req = task.update_annotations.call_args[0][0]
+        sent_shape = sent_req.shapes[0]
+        self.assertEqual(str(sent_shape.type), "skeleton")
+        self.assertEqual(len(sent_shape.elements), 3)
+        self.assertFalse(sent_shape.elements[0].outside)
+        self.assertTrue(sent_shape.elements[2].outside)  # conf 0.05 < 0.25
+
+        # 3. Testa fallback para 'points' quando label destino não é skeleton
+        task.update_annotations.reset_mock()
+        with patch("app.frameworks.yolo.predictor.get_cached_frame_bytes", return_value=fake_bytes):
+            counts_pts = predict_task(
+                task=task,
+                model=model,
+                mode="pose",
+                class_map={0: 600},
+                threshold=0.40,
+                dest_skeleton_schemas={},
+            )
+        self.assertEqual(counts_pts["sent"], 1)
+        fallback_shape = task.update_annotations.call_args[0][0].shapes[0]
+        self.assertEqual(str(fallback_shape.type), "points")
+        self.assertEqual(fallback_shape.points, [40.0, 50.0, 80.0, 90.0])
+
+    def test_pose_ui_training_analyze_and_prediction_mapping(self):
+        """Valida renderização da opção Pose na análise de treino e no mapeamento de predição."""
+        with (
+            patch("app.modules.training.router.analyze_dataset_service", return_value={
+                "total_images": 15,
+                "annotated_images": 10,
+                "empty_images": 5,
+                "rectangles": 0,
+                "polygons": 0,
+                "skeletons": 10,
+                "points": 0,
+                "labels": {"equipamento": 10},
+                "incompatible": {},
+                "detection_compatible_frames": 0,
+                "segmentation_compatible_frames": 0,
+                "pose_compatible_frames": 10,
+                "skeleton_schemas": [{"id": 10, "name": "equipamento", "sublabels": [{"id": 1, "name": "base"}, {"id": 2, "name": "topo"}]}],
+            }),
+            patch("app.modules.training.router.list_available_models", return_value=[]),
+            patch("app.modules.training.router.list_project_camera_sources_service", return_value=[]),
+        ):
+            r_train = self.client.post("/training/analyze", data={"project_id": 1, "task_ids": [10]})
+        self.assertEqual(r_train.status_code, 200)
+        self.assertIn("Pose (Keypoints / Esqueleto)", r_train.text)
+        self.assertIn("Skeletons / Keypoints", r_train.text)
+        self.assertIn("Esqueletos (Pose) no Projeto", r_train.text)
+
+        with patch("app.modules.prediction.router.get_mapping_options", return_value={
+            "source_classes": {0: "equipamento"},
+            "destination_labels": {500: "equipamento"},
+            "suggestions": {0: 500},
+            "model_mode": "pose",
+            "kpt_shape": [2, 3],
+            "dest_skeletons": {500: {"id": 500, "name": "equipamento", "sublabels": [{"id": 1, "name": "base"}, {"id": 2, "name": "topo"}]}},
+        }):
+            r_map = self.client.post("/prediction/mapping", data={"model_checkpoint": "pose/run_001", "destination_project_id": 1})
+        self.assertEqual(r_map.status_code, 200)
+        self.assertIn("Modelo YOLO Pose (2 keypoints)", r_map.text)
+        self.assertIn("[Skeleton: 2 pts]", r_map.text)
+
 
 if __name__ == "__main__":
     unittest.main()

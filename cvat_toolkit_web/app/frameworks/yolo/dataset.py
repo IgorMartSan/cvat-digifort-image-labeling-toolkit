@@ -13,9 +13,12 @@ from app.core.config import DATA_DIR
 from app.frameworks.yolo.annotations import (
     _value,
     clip_polygon_to_rect,
+    clip_pose_to_rect,
     clip_rectangle_to_rect,
+    infer_flip_idx,
     polygon_to_bbox,
     polygon_to_yolo,
+    pose_to_yolo,
     rectangle_to_yolo,
     shapes_from,
 )
@@ -33,35 +36,180 @@ def get_cached_frame_bytes(task: Any, frame: int) -> bytes:
     return content
 
 
+def _extract_point_pair(points: Any) -> Optional[Tuple[float, float]]:
+    if isinstance(points, str):
+        vals = [float(p) for p in points.replace(",", " ").split() if p.strip()]
+    else:
+        vals = [float(p) for p in (points or [])]
+    if len(vals) < 2:
+        return None
+    return vals[0], vals[1]
+
+
 def collect_task_items(
     task: Any,
     mode: str,
     derive_polygons: bool = True,
     include_empty: bool = False,
     on_progress: Optional[Callable[[int, int, str], None]] = None,
+    skeleton_schemas: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     meta = task.get_meta()
     frame_count = int(_value(meta, "size", 0))
     deleted_frames = set(_value(meta, "deleted_frames", []) or [])
 
     annotations = task.get_annotations()
+    all_shapes = shapes_from(annotations)
     by_frame: Dict[int, List[Dict[str, Any]]] = {}
 
-    for shape in shapes_from(annotations):
-        kind = str(_value(shape, "type", "")).lower()
-        if kind not in {"rectangle", "polygon"}:
-            continue
-        frame_idx = int(_value(shape, "frame", 0))
-        if frame_idx in deleted_frames:
-            continue
-        if (mode == "detection" and (kind == "rectangle" or derive_polygons)) or (
-            mode == "segmentation" and kind == "polygon"
-        ):
-            by_frame.setdefault(frame_idx, []).append({
-                "type": kind,
-                "label_id": int(_value(shape, "label_id")),
-                "points": _value(shape, "points", []),
-            })
+    if mode == "pose":
+        rects_by_group: Dict[Tuple[int, int], Tuple[int, List[float]]] = {}
+        standalone_points_by_frame: Dict[int, List[Any]] = defaultdict(list)
+        frames_with_skeleton: set = set()
+
+        for shape in all_shapes:
+            kind = str(_value(shape, "type", "")).lower()
+            frame_idx = int(_value(shape, "frame", 0))
+            if frame_idx in deleted_frames:
+                continue
+            group_id = int(_value(shape, "group", 0) or 0)
+            if kind == "rectangle" and group_id > 0:
+                pts = _value(shape, "points", []) or []
+                if len(pts) >= 4:
+                    rects_by_group[(frame_idx, group_id)] = (int(_value(shape, "label_id")), list(pts[:4]))
+
+        for shape in all_shapes:
+            kind = str(_value(shape, "type", "")).lower()
+            frame_idx = int(_value(shape, "frame", 0))
+            if frame_idx in deleted_frames:
+                continue
+            if kind == "skeleton":
+                frames_with_skeleton.add(frame_idx)
+                label_id = int(_value(shape, "label_id"))
+                elements = list(_value(shape, "elements", []) or [])
+                schema = (skeleton_schemas or {}).get(label_id)
+                if schema and schema.get("sublabels"):
+                    sublabels = schema["sublabels"]
+                    sub_ids = [int(sl["id"]) for sl in sublabels]
+                    kpt_names = [str(sl["name"]) for sl in sublabels]
+                else:
+                    sub_ids = sorted({int(_value(el, "label_id")) for el in elements})
+                    kpt_names = [str(sid) for sid in sub_ids]
+
+                elem_map = {int(_value(el, "label_id")): el for el in elements}
+                keypoints: List[Tuple[float, float, int]] = []
+                for sid in sub_ids:
+                    el = elem_map.get(sid)
+                    if el is None or bool(_value(el, "outside", False)):
+                        keypoints.append((0.0, 0.0, 0))
+                        continue
+                    pair = _extract_point_pair(_value(el, "points", []))
+                    if pair is None:
+                        keypoints.append((0.0, 0.0, 0))
+                        continue
+                    vis = 1 if bool(_value(el, "occluded", False)) else 2
+                    keypoints.append((pair[0], pair[1], vis))
+
+                if any(v > 0 for _, _, v in keypoints):
+                    group_id = int(_value(shape, "group", 0) or 0)
+                    bbox_info = rects_by_group.get((frame_idx, group_id)) if group_id > 0 else None
+                    by_frame.setdefault(frame_idx, []).append({
+                        "type": "pose",
+                        "label_id": label_id,
+                        "bbox": bbox_info[1] if bbox_info else None,
+                        "keypoints": keypoints,
+                        "kpt_names": kpt_names,
+                    })
+            elif kind == "points":
+                standalone_points_by_frame[frame_idx].append(shape)
+
+        # Fallback para projetos que usam shapes 'points' (agrupados ou multiponto) sem skeleton
+        for frame_idx, pt_shapes in standalone_points_by_frame.items():
+            if frame_idx in frames_with_skeleton:
+                continue
+            by_group: Dict[int, List[Any]] = defaultdict(list)
+            ungrouped: List[Any] = []
+            for s in pt_shapes:
+                gid = int(_value(s, "group", 0) or 0)
+                if gid > 0:
+                    by_group[gid].append(s)
+                else:
+                    ungrouped.append(s)
+
+            for gid, grp_shapes in by_group.items():
+                grp_shapes_sorted = sorted(grp_shapes, key=lambda s: int(_value(s, "label_id", 0)))
+                keypoints = []
+                kpt_names = []
+                for gs in grp_shapes_sorted:
+                    raw_pts = list(_value(gs, "points", []) or [])
+                    vis = 0 if bool(_value(gs, "outside", False)) else (1 if bool(_value(gs, "occluded", False)) else 2)
+                    for i in range(0, len(raw_pts) - 1, 2):
+                        keypoints.append((float(raw_pts[i]), float(raw_pts[i + 1]), vis))
+                        kpt_names.append(str(_value(gs, "label_id", len(kpt_names))))
+                if any(v > 0 for _, _, v in keypoints):
+                    bbox_info = rects_by_group.get((frame_idx, gid))
+                    lbl = bbox_info[0] if bbox_info else int(_value(grp_shapes_sorted[0], "label_id"))
+                    by_frame.setdefault(frame_idx, []).append({
+                        "type": "pose",
+                        "label_id": lbl,
+                        "bbox": bbox_info[1] if bbox_info else None,
+                        "keypoints": keypoints,
+                        "kpt_names": kpt_names,
+                    })
+
+            if ungrouped:
+                # Se houver shapes multiponto (>= 4 coords), cada shape é uma instância; caso contrário agrupa os pontos do frame
+                multi_shapes = [s for s in ungrouped if len(_value(s, "points", []) or []) >= 4]
+                single_shapes = [s for s in ungrouped if len(_value(s, "points", []) or []) == 2]
+                for ms in multi_shapes:
+                    raw_pts = list(_value(ms, "points", []) or [])
+                    vis = 0 if bool(_value(ms, "outside", False)) else (1 if bool(_value(ms, "occluded", False)) else 2)
+                    keypoints = [
+                        (float(raw_pts[i]), float(raw_pts[i + 1]), vis)
+                        for i in range(0, len(raw_pts) - 1, 2)
+                    ]
+                    if any(v > 0 for _, _, v in keypoints):
+                        by_frame.setdefault(frame_idx, []).append({
+                            "type": "pose",
+                            "label_id": int(_value(ms, "label_id")),
+                            "bbox": None,
+                            "keypoints": keypoints,
+                            "kpt_names": [f"kpt_{i}" for i in range(len(keypoints))],
+                        })
+                if single_shapes:
+                    single_sorted = sorted(single_shapes, key=lambda s: int(_value(s, "label_id", 0)))
+                    keypoints = []
+                    kpt_names = []
+                    for ss in single_sorted:
+                        pair = _extract_point_pair(_value(ss, "points", []))
+                        if pair:
+                            vis = 0 if bool(_value(ss, "outside", False)) else (1 if bool(_value(ss, "occluded", False)) else 2)
+                            keypoints.append((pair[0], pair[1], vis))
+                            kpt_names.append(str(_value(ss, "label_id", len(kpt_names))))
+                    if any(v > 0 for _, _, v in keypoints):
+                        by_frame.setdefault(frame_idx, []).append({
+                            "type": "pose",
+                            "label_id": int(_value(single_sorted[0], "label_id")),
+                            "bbox": None,
+                            "keypoints": keypoints,
+                            "kpt_names": kpt_names,
+                        })
+    else:
+        for shape in all_shapes:
+            kind = str(_value(shape, "type", "")).lower()
+            if kind not in {"rectangle", "polygon"}:
+                continue
+            frame_idx = int(_value(shape, "frame", 0))
+            if frame_idx in deleted_frames:
+                continue
+            if (mode == "detection" and (kind == "rectangle" or derive_polygons)) or (
+                mode == "segmentation" and kind == "polygon"
+            ):
+                by_frame.setdefault(frame_idx, []).append({
+                    "type": kind,
+                    "label_id": int(_value(shape, "label_id")),
+                    "points": _value(shape, "points", []),
+                })
 
     active_frames = [f for f in range(frame_count) if f not in deleted_frames]
     total_active = len(active_frames)
@@ -169,6 +317,18 @@ def _clip_item_objects_for_crop(
     kept: List[Dict[str, Any]] = []
     for obj in objects:
         kind = obj["type"]
+        if kind == "pose":
+            clipped_pose = clip_pose_to_rect(obj.get("bbox"), obj["keypoints"], rx1, ry1, rx2, ry2)
+            if clipped_pose is not None:
+                c_bbox, c_kpts = clipped_pose
+                kept.append({
+                    "type": "pose",
+                    "label_id": obj["label_id"],
+                    "bbox": c_bbox,
+                    "keypoints": c_kpts,
+                    "kpt_names": obj.get("kpt_names", []),
+                })
+            continue
         points = obj["points"]
         if kind == "polygon":
             if mode == "detection":
@@ -297,6 +457,26 @@ def build_yolo_dataset(
     )
     class_index = {label_id: index for index, label_id in enumerate(classes)}
 
+    nkpt = 0
+    kpt_names_by_cls: Dict[int, List[str]] = {}
+    flip_idx: List[int] = []
+    if mode == "pose":
+        nkpt = max((len(obj.get("keypoints", [])) for item in annotated for obj in item["objects"]), default=0)
+        if nkpt < 1:
+            raise ValueError("Nenhum keypoint válido encontrado para o treinamento de Pose.")
+        for item in annotated:
+            for obj in item["objects"]:
+                cidx = class_index[obj["label_id"]]
+                if cidx not in kpt_names_by_cls and obj.get("kpt_names"):
+                    names_list = list(obj["kpt_names"])
+                    while len(names_list) < nkpt:
+                        names_list.append(f"kpt_{len(names_list)}")
+                    kpt_names_by_cls[cidx] = names_list[:nkpt]
+        if kpt_names_by_cls:
+            first_names = next(iter(kpt_names_by_cls.values()))
+            if all(names == first_names for names in kpt_names_by_cls.values()):
+                flip_idx = infer_flip_idx(first_names)
+
     output_dir.mkdir(parents=True, exist_ok=False)
     first_image_size: Optional[Tuple[int, int]] = None
     max_side = 0
@@ -317,6 +497,18 @@ def build_yolo_dataset(
 
             rows: List[str] = []
             for obj in item["objects"]:
+                if mode == "pose":
+                    kpts = list(obj["keypoints"])
+                    while len(kpts) < nkpt:
+                        kpts.append((0.0, 0.0, 0))
+                    coords = pose_to_yolo(obj.get("bbox"), kpts[:nkpt], width, height)
+                    bbox_str = " ".join(f"{value:.6f}" for value in coords[:4])
+                    kpt_parts: List[str] = []
+                    for i in range(4, len(coords), 3):
+                        kpt_parts.append(f"{coords[i]:.6f} {coords[i + 1]:.6f} {int(coords[i + 2])}")
+                    rows.append(f"{class_index[obj['label_id']]} {bbox_str} " + " ".join(kpt_parts))
+                    continue
+
                 points = obj["points"]
                 if mode == "detection":
                     if obj["type"] == "polygon":
@@ -329,17 +521,28 @@ def build_yolo_dataset(
                 rows.append(f"{class_index[obj['label_id']]} " + " ".join(f"{value:.6f}" for value in coords))
             label_path.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
 
+    yaml_lines = [
+        "path: " + str(output_dir.resolve()).replace("\\", "/"),
+        "train: images/train",
+        "val: images/val",
+    ]
+    if mode == "pose":
+        yaml_lines.append(f"kpt_shape: [{nkpt}, 3]")
+        if flip_idx:
+            yaml_lines.append("flip_idx: " + json.dumps(flip_idx))
+    yaml_lines.append("names:")
+    for i, label_id in enumerate(classes):
+        yaml_lines.append(f"  {i}: {json.dumps(label_names.get(label_id, str(label_id)), ensure_ascii=False)}")
+    if mode == "pose" and kpt_names_by_cls:
+        yaml_lines.append("kpt_names:")
+        for i in range(len(classes)):
+            names_for_cls = kpt_names_by_cls.get(i, [f"kpt_{k}" for k in range(nkpt)])
+            yaml_lines.append(f"  {i}:")
+            for kname in names_for_cls:
+                yaml_lines.append(f"    - {json.dumps(kname, ensure_ascii=False)}")
+
     yaml_path = output_dir / "dataset.yaml"
-    yaml_path.write_text(
-        "path: " + str(output_dir.resolve()).replace("\\", "/") + "\n"
-        "train: images/train\nval: images/val\n"
-        "names:\n"
-        + "".join(
-            f"  {i}: {json.dumps(label_names.get(label_id, str(label_id)), ensure_ascii=False)}\n"
-            for i, label_id in enumerate(classes)
-        ),
-        encoding="utf-8",
-    )
+    yaml_path.write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
     summary: Dict[str, Any] = {
         "selected": len(selected),
         "train": len(train),
@@ -349,6 +552,10 @@ def build_yolo_dataset(
         "image_size_px": list(first_image_size) if first_image_size else None,
         "max_side": max_side,
     }
+    if mode == "pose":
+        summary["kpt_shape"] = [nkpt, 3]
+        summary["kpt_names"] = kpt_names_by_cls
+        summary["has_flip_idx"] = bool(flip_idx)
     if crop_active and ref_orig_size and ref_crop_box:
         rx1, ry1, rx2, ry2 = ref_crop_box
         summary["treatment"] = {

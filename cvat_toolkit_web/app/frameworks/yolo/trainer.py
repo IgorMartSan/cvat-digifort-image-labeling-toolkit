@@ -17,7 +17,7 @@ class YoloTrainer(BaseTrainer):
 
     @property
     def supported_modes(self) -> List[str]:
-        return ["detection", "segmentation"]
+        return ["detection", "segmentation", "pose"]
 
     def prepare_dataset(
         self,
@@ -62,10 +62,12 @@ class YoloTrainer(BaseTrainer):
             else:
                 base_name = base_model
 
-            # Normaliza sufixo se for segmentação
-            clean_base = base_name.replace("-seg", "")
+            # Normaliza sufixo de acordo com a modalidade
+            clean_base = base_name.replace("-seg", "").replace("-pose", "")
             if mode == "segmentation":
                 resolved_weights = f"{clean_base}-seg.pt"
+            elif mode == "pose":
+                resolved_weights = f"{clean_base}-pose.pt"
             else:
                 resolved_weights = f"{clean_base}.pt"
 
@@ -99,7 +101,12 @@ class YoloTrainer(BaseTrainer):
                 # Obtém perdas
                 loss_val = float(getattr(trainer, "loss", 0.0) or 0.0)
                 # Formata log limpo
-                map50 = metrics.get("metrics/mAP50(B)", metrics.get("metrics/mAP50(M)", 0.0))
+                if mode == "pose":
+                    map50 = metrics.get("metrics/mAP50(P)", metrics.get("metrics/mAP50(B)", 0.0))
+                elif mode == "segmentation":
+                    map50 = metrics.get("metrics/mAP50(M)", metrics.get("metrics/mAP50(B)", 0.0))
+                else:
+                    map50 = metrics.get("metrics/mAP50(B)", metrics.get("metrics/mAP50(M)", 0.0))
                 if log_callback:
                     log_callback({
                         "type": "epoch",
@@ -151,6 +158,12 @@ class YoloTrainer(BaseTrainer):
             else:
                 resolved_fw = self.name
 
+        counts_meta = dataset_info.get("counts") or {}
+        if mode == "pose" and counts_meta.get("kpt_shape") and "kpt_shape" not in metadata:
+            metadata["kpt_shape"] = counts_meta["kpt_shape"]
+            if counts_meta.get("kpt_names"):
+                metadata["kpt_names"] = counts_meta["kpt_names"]
+
         metadata.update({
             "framework": resolved_fw,
             "mode": mode,
@@ -190,7 +203,12 @@ def list_available_models() -> List[Dict[str, Any]]:
                 mode = metadata.get("mode", "detection")
                 images_count = metadata.get("images_count") or metadata.get("images_selected", 0)
                 metrics = metadata.get("metrics", {})
-                map50_val = metrics.get("metrics/mAP50(M)") if mode == "segmentation" else metrics.get("metrics/mAP50(B)")
+                if mode == "segmentation":
+                    map50_val = metrics.get("metrics/mAP50(M)")
+                elif mode == "pose":
+                    map50_val = metrics.get("metrics/mAP50(P)")
+                else:
+                    map50_val = metrics.get("metrics/mAP50(B)")
                 if map50_val is None:
                     map50_val = metrics.get("metrics/mAP50(B)") or metrics.get("map50")
                 map50_str = f"{round(float(map50_val)*100, 1)}%" if isinstance(map50_val, (int, float)) else "-"
@@ -205,7 +223,7 @@ def list_available_models() -> List[Dict[str, Any]]:
 
                 proj_name = metadata.get("project", {}).get("name") or metadata.get("project_name", "Manual/Importado")
                 run_display = metadata_path.parent.name
-                mode_desc = "Segmentação" if mode == "segmentation" else "Detecção"
+                mode_desc = "Segmentação" if mode == "segmentation" else ("Pose" if mode == "pose" else "Detecção")
                 parts = [run_display, f"({mode_desc})"]
                 if trained_at_short != "-":
                     parts.append(f"• {trained_at_short}")

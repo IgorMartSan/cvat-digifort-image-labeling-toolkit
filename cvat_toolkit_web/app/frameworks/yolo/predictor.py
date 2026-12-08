@@ -90,7 +90,7 @@ class YoloPredictor(BasePredictor):
 
     @property
     def supported_modes(self) -> List[str]:
-        return ["detection", "segmentation"]
+        return ["detection", "segmentation", "pose"]
 
     def load_model(self, checkpoint_path: Path) -> Any:
         from ultralytics import YOLO
@@ -127,6 +127,23 @@ class YoloPredictor(BasePredictor):
                         "type": "rectangle",
                         "points": [float(v) for v in xyxy],
                     })
+                elif mode == "pose":
+                    if getattr(result, "keypoints", None) is None or result.keypoints.xy is None or index >= len(result.keypoints.xy):
+                        continue
+                    kpts_xy = result.keypoints.xy[index].tolist()
+                    kpts_conf = result.keypoints.conf[index].tolist() if result.keypoints.conf is not None else [1.0] * len(kpts_xy)
+                    keypoints = [
+                        [float(pt[0]), float(pt[1]), float(kpts_conf[ki] if ki < len(kpts_conf) else 1.0)]
+                        for ki, pt in enumerate(kpts_xy)
+                    ]
+                    detected.append({
+                        "class_index": source_id,
+                        "class_name": class_name,
+                        "confidence": score,
+                        "type": "pose",
+                        "bbox": [float(v) for v in box.xyxy[0].tolist()],
+                        "keypoints": keypoints,
+                    })
                 else:
                     if result.masks is None or index >= len(result.masks.xy):
                         continue
@@ -143,6 +160,97 @@ class YoloPredictor(BasePredictor):
         return detected
 
 
+def _build_pose_cvat_shape(
+    frame: int,
+    label_id: int,
+    score: float,
+    kpts_xy: List[List[float]],
+    kpts_conf: List[float],
+    dest_skeleton_schema: Optional[Dict[str, Any]],
+    model_kpt_names: Optional[List[str]] = None,
+    kpt_conf_threshold: float = 0.25,
+) -> Optional[models.LabeledShapeRequest]:
+    """Constrói LabeledShapeRequest para CVAT em modo Pose (skeleton nativo ou fallback para points)."""
+    if not kpts_xy:
+        return None
+
+    sublabels = (dest_skeleton_schema or {}).get("sublabels") or []
+    if sublabels:
+        # Mapeia sublabels por nome (se kpt_names disponível) ou por índice posicional
+        name_to_idx: Dict[str, int] = {}
+        if model_kpt_names:
+            name_to_idx = {str(n).strip().casefold(): idx for idx, n in enumerate(model_kpt_names)}
+
+        elements: List[models.SubLabeledShapeRequest] = []
+        used_indices: set = set()
+        for pos_idx, sl in enumerate(sublabels):
+            sl_id = int(sl["id"])
+            sl_name_norm = str(sl.get("name", "")).strip().casefold()
+            kpt_idx = name_to_idx.get(sl_name_norm)
+            if kpt_idx is None or kpt_idx in used_indices:
+                kpt_idx = pos_idx
+            if kpt_idx >= len(kpts_xy):
+                continue
+            used_indices.add(kpt_idx)
+            kx, ky = float(kpts_xy[kpt_idx][0]), float(kpts_xy[kpt_idx][1])
+            kconf = float(kpts_conf[kpt_idx]) if kpt_idx < len(kpts_conf) else 1.0
+            is_outside = (kconf < kpt_conf_threshold) or (kx <= 0.0 and ky <= 0.0)
+            elements.append(
+                models.SubLabeledShapeRequest(
+                    frame=frame,
+                    label_id=sl_id,
+                    type="points",
+                    points=[0.0, 0.0] if is_outside else [kx, ky],
+                    occluded=False,
+                    outside=is_outside,
+                    z_order=0,
+                    rotation=0.0,
+                    source="auto",
+                    score=kconf,
+                    attributes=[],
+                )
+            )
+        if not elements:
+            return None
+        return models.LabeledShapeRequest(
+            frame=frame,
+            label_id=label_id,
+            type="skeleton",
+            points=[],
+            occluded=False,
+            outside=False,
+            z_order=0,
+            rotation=0.0,
+            source="auto",
+            score=score,
+            attributes=[],
+            elements=elements,
+        )
+
+    # Fallback se a label de destino no CVAT não for skeleton (envia pontos visíveis como 'points')
+    flat_points: List[float] = []
+    for ki, pt in enumerate(kpts_xy):
+        kx, ky = float(pt[0]), float(pt[1])
+        kconf = float(kpts_conf[ki]) if ki < len(kpts_conf) else 1.0
+        if kconf >= kpt_conf_threshold and (kx > 0.0 or ky > 0.0):
+            flat_points.extend([kx, ky])
+    if len(flat_points) < 2:
+        return None
+    return models.LabeledShapeRequest(
+        frame=frame,
+        label_id=label_id,
+        type="points",
+        points=flat_points,
+        occluded=False,
+        outside=False,
+        z_order=0,
+        rotation=0.0,
+        source="auto",
+        score=score,
+        attributes=[],
+    )
+
+
 def predict_task(
     task: Any,
     model: Any,
@@ -154,6 +262,8 @@ def predict_task(
     max_instances_per_frame: int = 0,
     instance_limit_mode: str = "total",
     iou_threshold: float = 0.45,
+    dest_skeleton_schemas: Optional[Dict[int, Dict[str, Any]]] = None,
+    model_kpt_names: Optional[Dict[int, List[str]]] = None,
 ) -> Dict[str, int]:
     meta = task.get_meta()
     frame_count = int(_value(meta, "size", 0))
@@ -207,6 +317,24 @@ def predict_task(
                     if mode == "detection":
                         xyxy = box.xyxy[0].tolist()
                         shape_type, points = "rectangle", [float(v) for v in xyxy]
+                    elif mode == "pose":
+                        if getattr(result, "keypoints", None) is None or result.keypoints.xy is None or index >= len(result.keypoints.xy):
+                            continue
+                        kpts_xy = result.keypoints.xy[index].tolist()
+                        kpts_conf = result.keypoints.conf[index].tolist() if result.keypoints.conf is not None else [1.0] * len(kpts_xy)
+                        kpt_names_for_cls = (model_kpt_names or {}).get(source_id) or (model_kpt_names or {}).get(str(source_id))
+                        pose_shape = _build_pose_cvat_shape(
+                            frame=frame,
+                            label_id=label_id,
+                            score=float(box.conf.item()),
+                            kpts_xy=kpts_xy,
+                            kpts_conf=kpts_conf,
+                            dest_skeleton_schema=(dest_skeleton_schemas or {}).get(label_id),
+                            model_kpt_names=kpt_names_for_cls,
+                        )
+                        if pose_shape is not None:
+                            shapes.append(pose_shape)
+                        continue
                     else:
                         if result.masks is None or index >= len(result.masks.xy):
                             continue

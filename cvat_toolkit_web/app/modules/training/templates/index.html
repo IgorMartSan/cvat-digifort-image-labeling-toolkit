@@ -380,7 +380,7 @@
 
         const mode = formData.get('mode');
         if (!mode) {
-            alert('Por favor, selecione o Tipo de Treinamento (Detection ou Segmentation).');
+            alert('Por favor, selecione o Tipo de Treinamento (Detection, Segmentation ou Pose).');
             showTrainingStep(5);
             const modeSelect = document.getElementById('train-mode');
             if (modeSelect) {

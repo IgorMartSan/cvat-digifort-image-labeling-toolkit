@@ -8,6 +8,13 @@
         Associe cada classe detectada pelo modelo à label correspondente no CVAT e defina os parâmetros de confiança.
     </p>
 
+    {% if model_mode == 'pose' %}
+    <div class="alert alert-info py-2 px-3 small mb-3">
+        <strong>🦴 Modelo YOLO Pose{% if kpt_shape %} ({{ kpt_shape[0] }} keypoints){% endif %}:</strong>
+        Selecione no projeto de destino uma label do tipo <strong>Skeleton</strong> com os keypoints correspondentes (exibidos entre colchetes). Caso a label escolhida não seja Skeleton, os pontos visíveis serão enviados como <code>points</code>.
+    </div>
+    {% endif %}
+
     <form id="prediction-start-form" onsubmit="handleStartPrediction(event)">
         <input type="hidden" name="model_checkpoint" id="hidden_model_checkpoint" value="{{ model_checkpoint }}">
         <input type="hidden" name="destination_project_id" value="{{ destination_project_id }}">
@@ -38,8 +45,9 @@
                                     Selecione a label correspondente no CVAT...
                                 </option>
                                 {% for dest_id, dest_name in destination_labels.items() %}
+                                {% set sk_info = dest_skeletons.get(dest_id) if dest_skeletons else None %}
                                 <option value="{{ dest_id }}" {% if suggestions.get(src_id) == dest_id %}selected{% endif %}>
-                                    {{ dest_name }} (ID: {{ dest_id }})
+                                    {{ dest_name }} (ID: {{ dest_id }}){% if sk_info %} [Skeleton: {{ sk_info.sublabels|length }} pts]{% endif %}
                                 </option>
                                 {% endfor %}
                             </select>
